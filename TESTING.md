@@ -1,19 +1,17 @@
 # Verification and release gate
 
-## Performed during upgrade
-- Reopened and extracted supplied archive; all six original images retained.
-- Compared source and PRD; removed duplicate layout sections and repaired navigation targets.
-- TypeScript transpile syntax check passed for App.tsx, main.tsx, siteConfig.tsx and all three new component files. This is not a dependency-aware typecheck.
-- Local image path verified; portrait compressed as WebP. The original JPG is retained unchanged.
-- npm registry lookup failed with EAI_AGAIN (DNS/network); no full npm install/build or functional React end-to-end test was possible here.
+## Performed in V1.1.1 release audit
+- **Typecheck, Lint & Production Build**: Ran `npm run typecheck`, `npm run lint`, and `npm run build` (`vite build` + `tsc --noEmit` across `src/`, `server.ts`, `server/`, `api/`) — all passed cleanly. Confirmed `dist/` bundle contains zero `GEMINI_API_KEY` or `@google/genai` references.
+- **Vercel `/api/chat` & Model Config Audit**: Verified `api/chat.ts` bundles cleanly with `esbuild` (ESM, Node target) and handles `GET` (`405`) and `POST` without `GEMINI_API_KEY` (`503` `{ fallback: true }`). Verified `resolveConfiguredModel()` defaults to `gemini-4-hydrogen`, allows valid free-tier `GEMINI_MODEL` overrides (e.g., `gemini-3.1-flash-lite`, `gemini-2.5-flash`), blocks deprecated/paid-only models, and applies `thinkingConfig` only to Gemini 3/4 models.
+- **Headless Chromium Browser Audit (360, 390, 768, 1024, 1440px)**:
+  - Zero horizontal overflow at all 5 viewport widths.
+  - Refined `.value-strip` confirmed at `24px` border radius, equal item widths, 4 columns at `1024px`/`1440px`, 2 columns at `768px`, and 1 column at `360px`/`390px`, with staggered reveal reaching full visibility and matching `52px` hero button heights.
+  - Desktop nav links (`#home`, `#services`, `#projects`, `#pricing`, `#about`, `#contact`) and mobile hamburger menu (open + Escape close) verified.
+  - All 4 interactive concept modal demos verified (`Concept project · Interactive demo` disclosure banner, Desktop/Mobile preview toggle, interactive controls including Real Estate `Duplex` filter).
+  - OrderDialog validated whitespace rejection, optional target date, desired feature checkboxes, and prepared WhatsApp (`https://wa.me/2348063988299?text=...`) and `mailto:odubiyidarasimi.work@gmail.com` links without sending any real messages.
+  - Ask DBD confirmed `/api/health` check, disclosed offline FAQ fallback banner, accurate FAQ reply, and zero console/page/network errors.
 
-## Required before launch
-1. `npm install`, `npm run typecheck`, `npm run build`, `npm run preview`; check browser console for errors.
-2. At 360, 390, 768, 1024, and 1440px viewport widths: verify no horizontal overflow, no missing navigation/hero/pricing/footer, and readable text. Test on an actual phone and throttled mobile connection.
-3. All six main links must navigate to their actual sections. Open/close hamburger and test keyboard focus, Escape, browser refresh on a hash URL, and reduced-motion preference.
-4. Hover/tap service cards; check 3D art, learn-more expansion, plan selection and portrait/About card. Animations must not obstruct or clip actions.
-5. Open each portfolio concept and confirm it is labeled as such. Close with Escape and test the request button.
-6. For each pricing plan (including Revamp), validate required fields, preselection, changed selection, prepared message, copy fallback, close/reopen and no false success message. Verify configured WhatsApp/email targets manually using test data; do not send a real inquiry unintentionally.
-7. Open Ask DBD, try pricing/service/order queries, confirm scripted FAQ disclosure and contact handoff; verify no chat history stored after refresh.
-8. Check keyboard-only navigation, visible focus, contrast, zoom to 200%, screen reader labels, native dialog focus and touch targets. Test in Safari and Chrome.
-9. Check actual contact details, prices, terms, portfolio permissions and commercial hosting eligibility before public launch. Verify deployed HTTPS, domain, and metadata.
+## Owner release checklist (before publishing)
+1. **Set server environment variables** in Vercel (or host): `GEMINI_API_KEY` (free-tier Google AI Studio key, never `VITE_` prefixed) and optionally `GEMINI_MODEL`, `VITE_DBD_WHATSAPP`, `VITE_DBD_EMAIL`.
+2. **Test live Gemini response once key is added**: Verify Ask DBD returns a grounded AI answer (and never logs chat transcripts or receives order-form fields) and falls back cleanly on `429` free-tier quota limits.
+3. **Physical device & external app handoff check**: Open the site on an actual phone, verify WhatsApp and email app handoff with a test draft (without sending accidentally), and confirm Business/Pro/Revamp pricing terms.

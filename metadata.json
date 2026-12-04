@@ -1,0 +1,8 @@
+{
+  "name": "Dara Digital Build",
+  "description": "Websites, festive revamps, and Google Business Profile setup for growing Nigerian businesses.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

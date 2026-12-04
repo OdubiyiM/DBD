@@ -3,8 +3,31 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=22.12.0" },
-  "scripts": {"dev":"vite --host 0.0.0.0 --port 3000", "build":"tsc --noEmit && vite build", "preview":"vite preview", "typecheck":"tsc --noEmit", "lint":"tsc --noEmit"},
-  "dependencies": {"react":"^18.3.1", "react-dom":"^18.3.1", "lucide-react":"^0.468.0"},
-  "devDependencies": {"@types/react":"^18.3.18", "@types/react-dom":"^18.3.5", "@vitejs/plugin-react":"^5.0.0", "typescript":"^5.8.3", "vite":"^7.0.0"}
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "NODE_ENV=production tsx server.ts",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@google/genai": "^3.7.0",
+    "@types/express": "^5.0.6",
+    "express": "^5.3.0",
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "tsx": "^4.23.15"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^5.0.0",
+    "typescript": "^5.8.3",
+    "vite": "^7.0.0"
+  }
 }

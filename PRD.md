@@ -114,8 +114,8 @@ Keep this PRD in the repository as `PRD.md`. Increment the version for each appr
 | Version | Date | Change / decision | Status |
 |---|---|---|---|
 | 1.0 | 2026-12-03 | Initial portfolio and ordering requirements | Draft |
-| TBD | TBD | Future update | Pending |
-| TBD | TBD | Future update | Pending |
+| 1.1.0 | 2026-12-03 | Standalone frontend, responsive fixes, concept projects, inquiry handoff | Delivered |
+| 1.1.1 | 2026-12-03 | Official contacts (`2348063988299`, `odubiyidarasimi.work@gmail.com`), refined 4-benefit strip, interactive concept modal demos, favicon, and server-side Gemini `/api/chat` with FAQ fallback | Implemented in AI Studio draft |
 
 **Future update notes:**
 
@@ -131,6 +131,13 @@ Read this PRD before writing code. Use the latest desktop and mobile mockups for
 ---
 
 ### V1.1 implementation addendum
-This release adapts the supplied Meta AI source rather than replacing its visual identity. The original portrait, transparent logo mark and 3D service effects are retained; the logo's text is normalized to Dara Digital Build. A single responsive hero, pricing grid and footer replace conflicting variants. Four illustrative, clearly labeled project concepts, FAQs, process and inquiry workflow have been added. See `docs/ROADMAP.md` for future updates.
+This release adapts the supplied Meta AI source rather than replacing its visual identity. The original portrait, transparent logo mark and 3D service effects are retained; the logo's text is normalized to Dara Digital Build. A single responsive hero, pricing grid and footer replace conflicting variants. Four illustrative, clearly labeled project concepts, FAQs, process and inquiry workflow have been added. See `ROADMAP.md` for future updates.
 
-**Scope adjustment for V1.1:** no backend credentials or verified business contact details were provided. The form prepares an inquiry for copy or configured WhatsApp/email handoff, not a saved or confirmed order. The assistant remains a disclosed scripted FAQ assistant. Secure order persistence, owner access, reference numbers, real AI and payment features remain deferred; public launch is gated on contact configuration and full build/browser checks. Proposed higher-tier prices still require approval. The original PRD requirements remain the target for subsequent releases.
+**V1.1.1 incremental update:**
+- Official public contact defaults configured (`2348063988299` for WhatsApp, `odubiyidarasimi.work@gmail.com` for email) with optional `VITE_DBD_WHATSAPP` and `VITE_DBD_EMAIL` environment overrides.
+- Refined the 4-benefit strip below the hero into a 24px rounded card container with equal columns, aligned icons, responsive breakpoints, and subtle staggered entrance.
+- Upgraded the four clearly labeled concept project modals into interactive simulated demos with Desktop/Mobile preview toggles and prefilled inquiry handoff.
+- Added `/favicon.svg` and accessibility improvements (removed nested interactive elements on service/about cards, improved WCAG AA contrast on `#0369A1` actions, added mobile/chat focus management, optional target launch date, and desired feature checkboxes in the order dialog).
+- Added server-side Gemini chat endpoint (`POST /api/chat` via Express `server.ts` locally and `api/chat.ts` on Vercel) using `@google/genai` with `gemini-4-hydrogen` default, grounded DBD facts, rate limiting, input bounds, and explicit fallback to the offline FAQ assistant when `GEMINI_API_KEY` is unset or quota is reached.
+- Secure order database, owner authentication/dashboard, payments, and publishing remain deferred to later phases.
+

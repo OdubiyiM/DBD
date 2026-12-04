@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Dara Digital Build">
+  <rect width="64" height="64" rx="16" fill="#050B2E"/>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="none" stroke="#0090FF" stroke-opacity="0.45" stroke-width="2"/>
+  <text x="32" y="42" text-anchor="middle" font-family="ui-sans-system,system-ui,-apple-system,Segoe UI,sans-serif" font-weight="900">
+    <tspan fill="#38BDF8" font-size="22" font-weight="800">&lt;</tspan><tspan fill="#FFFFFF" font-size="30" font-weight="900">D</tspan><tspan fill="#38BDF8" font-size="22" font-weight="800">&gt;</tspan>
+  </text>
+</svg>
