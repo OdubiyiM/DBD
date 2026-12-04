@@ -1,17 +1,25 @@
 # Verification and release gate
 
-## Performed in V1.1.1 release audit
-- **Typecheck, Lint & Production Build**: Ran `npm run typecheck`, `npm run lint`, and `npm run build` (`vite build` + `tsc --noEmit` across `src/`, `server.ts`, `server/`, `api/`) — all passed cleanly. Confirmed `dist/` bundle contains zero `GEMINI_API_KEY` or `@google/genai` references.
-- **Vercel `/api/chat` & Model Config Audit**: Verified `api/chat.ts` bundles cleanly with `esbuild` (ESM, Node target) and handles `GET` (`405`) and `POST` without `GEMINI_API_KEY` (`503` `{ fallback: true }`). Verified `resolveConfiguredModel()` defaults to `gemini-4-hydrogen`, allows valid free-tier `GEMINI_MODEL` overrides (e.g., `gemini-3.1-flash-lite`, `gemini-2.5-flash`), blocks deprecated/paid-only models, and applies `thinkingConfig` only to Gemini 3/4 models.
-- **Headless Chromium Browser Audit (360, 390, 768, 1024, 1440px)**:
-  - Zero horizontal overflow at all 5 viewport widths.
-  - Refined `.value-strip` confirmed at `24px` border radius, equal item widths, 4 columns at `1024px`/`1440px`, 2 columns at `768px`, and 1 column at `360px`/`390px`, with staggered reveal reaching full visibility and matching `52px` hero button heights.
-  - Desktop nav links (`#home`, `#services`, `#projects`, `#pricing`, `#about`, `#contact`) and mobile hamburger menu (open + Escape close) verified.
-  - All 4 interactive concept modal demos verified (`Concept project · Interactive demo` disclosure banner, Desktop/Mobile preview toggle, interactive controls including Real Estate `Duplex` filter).
-  - OrderDialog validated whitespace rejection, optional target date, desired feature checkboxes, and prepared WhatsApp (`https://wa.me/2348063988299?text=...`) and `mailto:odubiyidarasimi.work@gmail.com` links without sending any real messages.
-  - Ask DBD confirmed `/api/health` check, disclosed offline FAQ fallback banner, accurate FAQ reply, and zero console/page/network errors.
+## Verified in latest build & audit (V1.2.0 — Owner Workspace V1.0 + Upgraded Concepts)
+- **Typecheck, Lint & Production Build**: `npm run typecheck`, `npm run lint` (`tsc --noEmit`), and `npm run build` (`vite build`) passed cleanly. Client bundle scan across 13 built files confirmed zero `process.env.*` secrets, zero live/test API keys, and zero `@google/genai` server dependencies bundled into `dist/`.
+- **Portfolio (Selected Work & Miniature Photographic Concepts)**:
+  - Verified live Selected Work cards (**Hi-Tech Industrial Maintenance LTD** `https://hitechidustrial.vercel.app` and **The Gentleman’s Cut** `https://gentlemans-cut2.vercel.app/`) remain cleanly separated above the four **Interactive Design Concepts**.
+  - Verified all 4 miniature browser-framed concept cards render bespoke generated local assets cleanly (`images=8, broken=0` in live browser checks) and tested all 4 interactive concept modals (`Beauty studio booking` slot simulation, `Restaurant menu & ordering` tray checkout, `Property listing website` Buy/Rent filter + viewing simulation, `Digital product catalogue` wishlist toggle + seller order simulation).
+- **DBD Studio Owner Workspace & Backend Security Suite (`npx tsx`)**:
+  - **Fail-Closed Auth & Origin Protection**: Verified unconfigured environments return `503`, missing/invalid Bearer JWTs return `401`, non-allowlisted or unconfirmed emails return `403`, cross-origin `Origin` mutations return `403`, and confirmed allowlisted owner tokens verify cleanly.
+  - **Public Inquiry Intake (`POST /api/inquiries`)**: Verified honeypot rejection (`400`), malicious URL rejection (`400`), `503` unconfigured fail-closed handling (allowing frontend WhatsApp/email fallback), valid creation (`201`), and client `idempotencyKey` deduplication (single record stored on duplicate submission).
+  - **Idempotent Conversion & Invoice Governance**: Verified duplicate `inquiries/convert` calls return `deduplicated: true` without creating duplicate client/project rows; verified `mode: "live"` rejection (`403`), non-Paystack `hostedInvoiceUrl` domain rejection (`400`), itemized invoice creation + issuance + freeze (`409` on duplicate issue), and void/reissue lineage.
+  - **CSV Export Formula Safety**: Verified `sanitizeCsvCell` and `GET /api/admin/export?type=inquiries` safely prefix cells starting with `=`, `+`, `-`, or `@`.
+  - **Scoped Token Enforcement & Concurrent Paystack Settlement**: Verified un-tokenized (`403`) and tampered-token (`403`) lookups against DB invoices are rejected while valid scoped tokens succeed (`200`); verified concurrent `Promise.all` calls to `settlePaystackInvoice` create exactly 1 payment and 1 immutable receipt; verified `handlePaystackWebhook` rejects invalid HMAC SHA-512 signatures (`401`), processes signed `charge.success` against `dbRepo`, and rejects kobo mismatches (`409`); verified explicit refund recording updates `netPaymentsReceivedKobo` while keeping `reconciliation.ledgerBalanced === true`.
+- **Responsive Browser Verification (Playwright)**:
+  - Tested both `/` and `/admin` (`Overview`, `Inquiries`, `Projects`, `Invoices`, `Payments & receipts`, `Activity`, `Settings`, New Invoice modal, and mobile drawer) across `320px`, `360px`, `390px`, `768px`, `1024px`, and `1440px` viewports with zero horizontal overflow (`scrollWidth === innerWidth`), zero broken images, and zero console/page errors.
+  - Verified `/admin/login` displays the fail-closed Setup Gate when Supabase env vars are missing and clearly labels isolated Sandbox Preview mode.
+- **Ask Dara AI Chatbot & Invoice-First Paystack Test Flows**:
+  - Verified Ask Dara drawer opens and dismisses via Escape without horizontal clipping.
+  - Note: Live Supabase Auth sign-in and live Supabase SQL execution depend on configuring host environment variables and running `supabase/migrations/001_dbd_owner_v1.sql` in the owner's Supabase project (verified here against `createInMemoryTestRepository()` and mocked auth responses).
 
-## Owner release checklist (before publishing)
-1. **Set server environment variables** in Vercel (or host): `GEMINI_API_KEY` (free-tier Google AI Studio key, never `VITE_` prefixed) and optionally `GEMINI_MODEL`, `VITE_DBD_WHATSAPP`, `VITE_DBD_EMAIL`.
-2. **Test live Gemini response once key is added**: Verify Ask DBD returns a grounded AI answer (and never logs chat transcripts or receives order-form fields) and falls back cleanly on `429` free-tier quota limits.
-3. **Physical device & external app handoff check**: Open the site on an actual phone, verify WhatsApp and email app handoff with a test draft (without sending accidentally), and confirm Business/Pro/Revamp pricing terms.
+## Owner prerequisites before enabling live Supabase Auth / DB & live Paystack payments
+1. **Apply Database Migration**: Execute `supabase/migrations/001_dbd_owner_v1.sql` in **Supabase Dashboard → SQL Editor** and create a verified owner account in Supabase Auth.
+2. **Configure Server Secrets (Vercel & AI Studio Secrets, never `VITE_` prefixed)**: Set `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `OWNER_ALLOWLIST_EMAILS`, `GEMINI_API_KEY`, `PAYSTACK_SECRET_KEY` (`sk_test_...`), `PAYSTACK_MODE=test`, and `APP_BASE_URL`.
+3. **Merchant Verification & Legal Terms (Before Live Billing)**: Complete Paystack merchant KYC verification and approve final DBD deposit, cancellation, and refund policies before considering `PAYSTACK_MODE=live`.
+

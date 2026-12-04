@@ -11,10 +11,10 @@
 
 | Release | Scope | Dependency / gate |
 |---|---|---|
-| 1.1.1 | Official contacts, refined benefit strip, interactive modal concept demos, favicon, accessibility fixes, server-side Gemini `/api/chat` with FAQ fallback, root duplicate cleanup | Delivered in draft; verify `GEMINI_API_KEY` on host and mobile browser checks |
-| 1.2 | Secure order requests, references, notifications and private owner dashboard | Backend database, authenticated owner, server validation, rate limits, retention, migration and tests |
-| 1.3 | Payment links, verified payment webhooks, invoices and deposits | Confirm merchant eligibility, financial terms and cancellation policy |
-| 2.0 | Optional client portal, project status and CRM | Authentication, per-user access controls, privacy and data migration |
+| 1.1.1 | Official contacts, refined benefit strip, interactive modal concept demos, favicon, accessibility fixes, server-side Gemini `/api/chat` with FAQ fallback, root duplicate cleanup | Delivered |
+| 1.2.0 | DBD Studio Owner Workspace V1.0 (`/admin`, `/admin/login`), Supabase Postgres + strict RLS + fail-closed owner JWT auth, `POST /api/inquiries` idempotency, itemized Paystack Test invoices, immutable receipts, and upgraded photographic miniature concept previews | Implemented in draft; apply `001_dbd_owner_v1.sql` and configure Supabase env vars before live owner use |
+| 1.3 | Live Paystack merchant settlement (`PAYSTACK_MODE=live`), direct Paystack API invoice creation from `/admin`, and automated owner/client email alerts | Confirm Paystack KYC verification, financial refund/deposit policy, and verified transactional email provider |
+| 2.0 | Optional client portal, conversion analytics, CMS content editing, and authenticated handoff from private Lead Finder | Separate authentication & per-client RLS; keep Lead Finder decoupled from public portfolio |
 
 Private lead-generation remains a separate authenticated application. Do not put prospect records in the public portfolio or frontend bundles.
 
@@ -30,7 +30,8 @@ Private lead-generation remains a separate authenticated application. Do not put
 |---|---|---|
 | 1.0 | Original Meta AI prototype and initial PRD | Supplied |
 | 1.1.0 | Standalone frontend, responsive fixes, project concepts and inquiry handoff | Delivered |
-| 1.1.1 | Official WhatsApp/email defaults, refined 4-benefit strip, interactive concept modal demos, favicon, accessibility polish, and server-side Gemini `/api/chat` with FAQ fallback | Implemented in draft |
+| 1.1.1 | Official WhatsApp/email defaults, refined 4-benefit strip, interactive concept modal demos, favicon, accessibility polish, and server-side Gemini `/api/chat` with FAQ fallback | Delivered |
+| 1.2.0 | DBD Studio Owner Workspace V1.0 (`/admin`), Supabase schema + fail-closed owner auth, durable inquiry intake, Paystack Test invoice governance + immutable receipts, and upgraded photographic miniature interactive concepts | Implemented & verified in draft |
 | TBD | | |
 
 ## Future update template

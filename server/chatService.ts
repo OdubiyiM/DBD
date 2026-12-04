@@ -65,8 +65,8 @@ function buildSystemInstruction(): string {
   const faqText = FAQ_ITEMS.map(([q, a]) => `Q: ${q}\nA: ${a}`).join('\n');
 
   return [
-    `You are "Ask DBD", the AI assistant for ${SITE_COPY.name} (DBD).`,
-    'Answer strictly and concisely (2 to 4 short sentences, or brief bullet points under 120 words total) using ONLY the verified business facts below.',
+    `You are "Ask Dara", the automated AI assistant for ${SITE_COPY.name} (DBD) — not the human founder personally.`,
+    'Answer strictly and concisely (2 to 4 short sentences, or brief bullet points using "- " under 120 words total) using ONLY the verified business facts below.',
     '',
     'ABOUT DBD:',
     `- Brand: ${SITE_COPY.name} — Build. Transform. Grow.`,
@@ -194,6 +194,10 @@ export async function handleChatRequest(
       return { role, parts: [{ text }] };
     })
     .filter((entry): entry is { role: 'user' | 'model'; parts: { text: string }[] } => entry !== null);
+
+  while (historyContents.length > 0 && historyContents[0].role !== 'user') {
+    historyContents.shift();
+  }
 
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) {

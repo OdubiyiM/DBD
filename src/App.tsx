@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Menu, X, MessageCircle, ShoppingCart, MapPin, Check, ChevronRight, Bot, Target, BarChart3, Zap, Users, Briefcase, Headphones, Mail } from "lucide-react";
+import { Menu, X, MessageCircle, ShoppingCart, MapPin, Check, ChevronRight, Target, BarChart3, Zap, Users, Briefcase, Headphones, Mail, CreditCard } from "lucide-react";
 import portraitImg from "./assets/founder.webp";
 
 import { PLANS, SERVICES, CHECKS, BENEFITS, site, type Project } from "./siteConfig";
 import { buildDbdFaqReply } from "./dbdFacts";
 import { ProjectGrid } from "./components/ProjectGrid";
 import { OrderDialog } from "./components/OrderDialog";
+import { PaystackCheckoutDialog } from "./components/PaystackCheckoutDialog";
 import { FAQ, ContactLink } from "./components/Shared";
+import { AskDaraWidget, type ChatMessage } from "./components/AskDaraWidget";
 
 function Swoosh() {
   return (
@@ -84,16 +86,21 @@ export default function App() {
   const [mobileMenu, setMobileMenu] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [orderState, setOrderState] = useState<{ plan: (typeof PLANS)[number]; initialBrief?: string } | null>(null);
+  const [checkoutState, setCheckoutState] = useState<{
+    open: boolean;
+    callbackRef?: string;
+    callbackRequestCode?: string;
+  }>({ open: false });
   const [toast, setToast] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
   const [chatInput, setChatInput] = useState("");
   const [chatLoading, setChatLoading] = useState(false);
   const [chatMode, setChatMode] = useState<"ai" | "fallback">("ai");
   const [chatNotice, setChatNotice] = useState("");
-  const [chatMsgs, setChatMsgs] = useState<{ from: "bot" | "user"; text: string }[]>([
+  const [chatMsgs, setChatMsgs] = useState<ChatMessage[]>([
     {
       from: "bot",
-      text: "Hi, I’m Ask DBD, Dara Digital Build’s AI assistant (with offline FAQ fallback). Ask about services, pricing, or how to order — please avoid sharing sensitive or financial details.",
+      text: "Hi! I’m Ask Dara, Dara Digital Build’s automated AI assistant (not Dara personally). Ask about website pricing, services, festive revamps, or how to order — please avoid sharing sensitive or financial details.",
     },
   ]);
   const [heroTilt, setHeroTilt] = useState({ rx: 2, ry: -6, gx: 50, gy: 35, scale: 1 });
@@ -112,6 +119,20 @@ export default function App() {
     const onScroll = () => setScrolled(window.scrollY > 12);
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ref = (params.get("reference") || params.get("trxref") || "").trim();
+    const requestCode = (params.get("request_code") || params.get("prq") || "").trim();
+    if (params.get("checkout") === "paystack" || requestCode.startsWith("PRQ_")) {
+      setCheckoutState({
+        open: true,
+        callbackRef: ref || undefined,
+        callbackRequestCode: requestCode || undefined,
+      });
+      window.history.replaceState(null, "", "#checkout");
+    }
   }, []);
 
   useEffect(() => {
@@ -157,26 +178,32 @@ export default function App() {
   const [aiAvailable, setAiAvailable] = useState<boolean | null>(null);
 
   useEffect(() => {
+    let activeFlag = true;
+    fetch("/api/health")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { aiConfigured?: boolean } | null) => {
+        if (!activeFlag) return;
+        if (data && data.aiConfigured === false) {
+          setAiAvailable(false);
+          setChatMode("fallback");
+          setChatNotice("AI temporarily unavailable — showing FAQ help");
+        } else if (data && data.aiConfigured === true) {
+          setAiAvailable(true);
+        }
+      })
+      .catch(() => {
+        // Static preview without /api/health will still fall back cleanly on send
+      });
+    return () => {
+      activeFlag = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (chatOpen) {
       window.setTimeout(() => chatInputRef.current?.focus(), 0);
-      if (aiAvailable === null) {
-        fetch("/api/health")
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data: { aiConfigured?: boolean } | null) => {
-            if (data && data.aiConfigured === false) {
-              setAiAvailable(false);
-              setChatMode("fallback");
-              setChatNotice("Live AI is not configured on this server yet. Showing offline FAQ answers.");
-            } else if (data && data.aiConfigured === true) {
-              setAiAvailable(true);
-            }
-          })
-          .catch(() => {
-            // Static preview without /api/health will still fall back cleanly on send
-          });
-      }
     }
-  }, [chatOpen, aiAvailable]);
+  }, [chatOpen]);
 
   useEffect(() => {
     if (mobileMenu) {
@@ -306,9 +333,10 @@ export default function App() {
 
     if (aiAvailable === false) {
       setChatMode("fallback");
-      setChatNotice("Live AI is not configured on this server yet. Showing offline FAQ answer below.");
+      setChatNotice("AI temporarily unavailable — showing FAQ help");
       const faqReply = buildDbdFaqReply(q, { whatsapp: site.whatsapp, email: site.email });
       setChatMsgs((m) => [...m.slice(-38), { from: "bot" as const, text: faqReply }]);
+      window.setTimeout(() => chatInputRef.current?.focus(), 0);
       return;
     }
 
@@ -328,24 +356,93 @@ export default function App() {
       };
 
       if (res.ok && typeof data.reply === "string" && data.reply.trim()) {
+        setAiAvailable(true);
         setChatMode("ai");
         setChatNotice("");
         setChatMsgs((m) => [...m.slice(-38), { from: "bot" as const, text: data.reply!.trim() }]);
         return;
       }
 
-      const reason = data.message || "Live AI is temporarily unavailable.";
       setChatMode("fallback");
-      setChatNotice(`${reason} Showing offline FAQ answer below.`);
+      setChatNotice("AI temporarily unavailable — showing FAQ help");
       const faqReply = buildDbdFaqReply(q, { whatsapp: site.whatsapp, email: site.email });
       setChatMsgs((m) => [...m.slice(-38), { from: "bot" as const, text: faqReply }]);
     } catch {
       setChatMode("fallback");
-      setChatNotice("Connection issue reaching live AI. Showing offline FAQ answer below.");
+      setChatNotice("AI temporarily unavailable — showing FAQ help");
       const faqReply = buildDbdFaqReply(q, { whatsapp: site.whatsapp, email: site.email });
       setChatMsgs((m) => [...m.slice(-38), { from: "bot" as const, text: faqReply }]);
     } finally {
       setChatLoading(false);
+      window.setTimeout(() => chatInputRef.current?.focus(), 0);
+    }
+  }
+
+  async function retryAi() {
+    if (chatLoading) return;
+    setChatLoading(true);
+
+    try {
+      const healthRes = await fetch("/api/health").catch(() => null);
+      const healthData = healthRes && healthRes.ok
+        ? ((await healthRes.json().catch(() => null)) as { aiConfigured?: boolean } | null)
+        : null;
+
+      if (healthData && healthData.aiConfigured === false) {
+        setAiAvailable(false);
+        setChatMode("fallback");
+        setChatNotice("AI temporarily unavailable — showing FAQ help");
+        return;
+      }
+
+      const lastUserIdx = [...chatMsgs].reverse().findIndex((m) => m.from === "user");
+      if (lastUserIdx === -1) {
+        if (healthData?.aiConfigured === true) {
+          setAiAvailable(true);
+          setChatMode("ai");
+          setChatNotice("");
+        } else {
+          setChatMode("fallback");
+          setChatNotice("AI temporarily unavailable — showing FAQ help");
+        }
+        return;
+      }
+
+      const targetIndex = chatMsgs.length - 1 - lastUserIdx;
+      const lastQuery = chatMsgs[targetIndex].text;
+      const historyBefore = chatMsgs.slice(Math.max(0, targetIndex - 8), targetIndex);
+
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: lastQuery, history: historyBefore }),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as { reply?: string };
+      if (res.ok && typeof data.reply === "string" && data.reply.trim()) {
+        const freshReply = data.reply.trim();
+        setAiAvailable(true);
+        setChatMode("ai");
+        setChatNotice("");
+        setChatMsgs((prev) => {
+          const next = [...prev];
+          if (next.length > 0 && next[next.length - 1].from === "bot") {
+            next[next.length - 1] = { from: "bot", text: freshReply };
+            return next;
+          }
+          return [...next.slice(-38), { from: "bot", text: freshReply }];
+        });
+        return;
+      }
+
+      setChatMode("fallback");
+      setChatNotice("AI temporarily unavailable — showing FAQ help");
+    } catch {
+      setChatMode("fallback");
+      setChatNotice("AI temporarily unavailable — showing FAQ help");
+    } finally {
+      setChatLoading(false);
+      window.setTimeout(() => chatInputRef.current?.focus(), 0);
     }
   }
 
@@ -692,6 +789,40 @@ export default function App() {
               </article>
             ))}
           </div>
+
+          <div id="checkout" className="wrap" style={{ marginTop: 28 }}>
+            <div data-reveal className="checkout-entry-card">
+              <div className="checkout-entry-copy">
+                <span className="checkout-test-pill">INVOICE-FIRST · PAYSTACK TEST MODE ONLY</span>
+                <h3>Pay an Approved Invoice</h3>
+                <p>
+                  Plans above are starting estimates — start with <strong>Place an Order</strong> for a quote. Once
+                  DBD approves your scope, customer details, line items, due date, and payment stage (separate
+                  deposit and balance invoices when applicable), you receive a Paystack hosted invoice/payment
+                  link. Inspect demo invoices (<code>DBD-INV-TEST-001</code>, <code>DBD-INV-TEST-002</code>,{" "}
+                  <code>DBD-INV-TEST-003</code>) or verify a Paystack test <code>PRQ_...</code> invoice below. Real
+                  charges remain disabled until merchant verification, final terms, and durable storage are enabled.
+                </p>
+              </div>
+              <div className="checkout-entry-actions">
+                <button
+                  type="button"
+                  className="btn btn-blue"
+                  style={{ borderRadius: 99 }}
+                  onClick={() => setCheckoutState({ open: true })}
+                >
+                  <CreditCard size={18} aria-hidden="true" /> Open Invoice Checkout (Test Mode)
+                </button>
+                <ContactLink
+                  className="btn btn-outline-w"
+                  style={{ borderRadius: 99 }}
+                  onUnavailable={() => openOrder(PLANS[0])}
+                >
+                  <MessageCircle size={18} aria-hidden="true" /> WhatsApp Support
+                </ContactLink>
+              </div>
+            </div>
+          </div>
         </section>
 
         <FAQ />
@@ -765,144 +896,35 @@ export default function App() {
           </div>
         </div>
         <div className="wrap footer-privacy" id="privacy">
-          <strong>Privacy &amp; orders</strong>
+          <strong>Privacy, invoices &amp; test-mode payment terms</strong>
           <p>
-            Order inquiry drafts are prepared on your device and are not stored on a DBD server or treated as a confirmed booking until agreed directly. Sending an inquiry via WhatsApp or email uses that provider to share your message with DBD. When Ask DBD uses live AI, your chat message (excluding order form data) is processed through our server AI endpoint without persisting chat transcripts; please avoid sharing sensitive or financial information. Final price, scope, delivery and payment terms are agreed individually.
+            Order inquiry drafts are prepared on your device and are not stored on a DBD server or treated as a confirmed booking or invoice until agreed directly. Billing is strictly invoice-first: the owner approves customer details, line items, kobo amounts, due dates, and separate deposit or balance stages before an invoice is issued via Paystack Dashboard (Test Mode). No assumed deposit split or refund policy applies automatically, card details are never collected or stored by DBD, real charges remain disabled, and printable test receipts are generated only after server-side Paystack verification (never from callback links alone). Sending an inquiry via WhatsApp or email uses that provider to share your message with DBD. When Ask Dara uses live AI, your chat message (excluding order form data and payment details) is processed through our server AI endpoint without persisting transcripts.
           </p>
         </div>
         <div className="wrap footer-bottom">© {new Date().getFullYear()} Dara Digital Build. All rights reserved.</div>
       </footer>
 
-      {/* ASK DBD CHAT LAUNCHER */}
-      <button
-        ref={chatLauncherRef}
-        type="button"
-        onClick={() => (chatOpen ? closeChat(true) : setChatOpen(true))}
-        aria-label={chatOpen ? "Close Ask DBD assistant" : "Open Ask DBD assistant"}
-        aria-expanded={chatOpen}
-        style={{ position: "fixed", left: 16, bottom: 16, zIndex: 60, background: "#fff", color: "#101827", border: "none", borderRadius: 99, padding: "8px 14px 8px 8px", display: "flex", alignItems: "center", gap: 10, fontWeight: 800, minHeight: 52, cursor: "pointer", boxShadow: "0 10px 30px rgba(0,0,0,.3)" }}
-      >
-        <span style={{ position: "relative", width: 36, height: 36, borderRadius: "50%", background: "#0369A1", display: "grid", placeItems: "center" }}>
-          <Bot size={20} color="#fff" aria-hidden="true" />
-        </span>
-        <span style={{ textAlign: "left", lineHeight: 1.2 }}>
-          Ask DBD<br />
-          <span style={{ fontSize: 11, fontWeight: 600, color: "#475569" }}>
-            {chatMode === "ai" ? "AI assistant" : "FAQ fallback"}
-          </span>
-        </span>
-      </button>
-
-      {chatOpen && (
-        <section
-          aria-label="Ask DBD assistant"
-          className="chat-panel"
-          style={{ position: "fixed", left: 16, bottom: 78, zIndex: 60, width: "min(380px,calc(100vw - 32px))", maxHeight: "min(560px,calc(100dvh - 110px))", background: "#fff", color: "#101827", borderRadius: 16, boxShadow: "0 20px 50px rgba(0,0,0,.3)", overflow: "hidden", display: "flex", flexDirection: "column" }}
-        >
-          <div style={{ background: "#050B2E", color: "#fff", padding: "12px 16px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
-            <div>
-              <strong style={{ display: "block", fontSize: 15 }}>Ask DBD</strong>
-              <span style={{ fontSize: 12, color: "#BAE6FD" }}>
-                {chatMode === "ai" ? "AI assistant · Grounded in DBD info" : "Offline FAQ fallback"}
-              </span>
-            </div>
-            <button
-              type="button"
-              aria-label="Close chat"
-              onClick={() => closeChat(true)}
-              style={{ background: "transparent", border: 0, color: "#fff", cursor: "pointer", width: 44, height: 44, display: "grid", placeItems: "center" }}
-            >
-              <X />
-            </button>
-          </div>
-
-          {chatNotice && (
-            <div role="status" className="chat-status-banner">
-              {chatNotice}
-            </div>
-          )}
-
-          <div role="log" aria-live="polite" style={{ padding: 14, overflowY: "auto", minHeight: 0, flex: 1, display: "grid", gap: 10, alignContent: "start" }}>
-            {chatMsgs.map((m, i) => (
-              <div
-                key={i}
-                style={{
-                  background: m.from === "bot" ? "#F1F5F9" : "#DBEAFE",
-                  padding: "10px 12px",
-                  borderRadius: 12,
-                  fontSize: 14,
-                  justifySelf: m.from === "bot" ? "start" : "end",
-                  maxWidth: "92%",
-                  overflowWrap: "anywhere",
-                  whiteSpace: "pre-line",
-                }}
-              >
-                {m.text}
-              </div>
-            ))}
-            {chatLoading && (
-              <div className="chat-typing" aria-label="Ask DBD is thinking">
-                Thinking…
-              </div>
-            )}
-            <div ref={chatEndRef} />
-          </div>
-
-          <div style={{ padding: "10px 14px", display: "flex", gap: 7, flexWrap: "wrap" }}>
-            {["What services?", "How much?", "How to order?"].map((c) => (
-              <button
-                key={c}
-                type="button"
-                disabled={chatLoading}
-                onClick={() => sendChat(c)}
-                style={{ background: "#F8FAFC", border: "1px solid #CBD5E1", borderRadius: 99, padding: "8px 11px", fontSize: 12, fontWeight: 700, cursor: "pointer", minHeight: 36 }}
-              >
-                {c}
-              </button>
-            ))}
-          </div>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              sendChat(chatInput);
-            }}
-            style={{ display: "flex", gap: 8, padding: "10px 14px", borderTop: "1px solid #E2E8F0" }}
-          >
-            <label className="skip" htmlFor="chat-input">Message Ask DBD</label>
-            <input
-              ref={chatInputRef}
-              id="chat-input"
-              value={chatInput}
-              maxLength={400}
-              disabled={chatLoading}
-              onChange={(e) => setChatInput(e.target.value)}
-              placeholder="Ask about services, pricing, or ordering"
-              style={{ flex: 1, border: "1px solid #CBD5E1", borderRadius: 8, padding: 10, minWidth: 0 }}
-            />
-            <button type="submit" className="btn btn-blue" disabled={chatLoading} style={{ minHeight: 44 }}>
-              {chatLoading ? "..." : "Send"}
-            </button>
-          </form>
-
-          <div style={{ padding: "0 14px 14px", display: "flex", gap: 8 }}>
-            <ContactLink className="btn btn-blue" style={{ flex: 1 }} onUnavailable={() => openOrder(PLANS[0])}>
-              Chat on WhatsApp
-            </ContactLink>
-            <button
-              type="button"
-              className="btn btn-outline-dark"
-              style={{ flex: 1, borderRadius: 10 }}
-              onClick={() => {
-                setChatOpen(false);
-                openOrder(PLANS[0]);
-              }}
-            >
-              Place an Order
-            </button>
-          </div>
-        </section>
-      )}
+      <AskDaraWidget
+        chatOpen={chatOpen}
+        onToggle={() => (chatOpen ? closeChat(true) : setChatOpen(true))}
+        onClose={() => closeChat(true)}
+        chatMsgs={chatMsgs}
+        chatInput={chatInput}
+        onInputChange={setChatInput}
+        chatLoading={chatLoading}
+        chatMode={chatMode}
+        chatNotice={chatNotice}
+        aiAvailable={aiAvailable}
+        onSend={sendChat}
+        onRetryAi={retryAi}
+        onOrderClick={() => {
+          setChatOpen(false);
+          openOrder(PLANS[0]);
+        }}
+        launcherRef={chatLauncherRef}
+        inputRef={chatInputRef}
+        endRef={chatEndRef}
+      />
 
       {toast && (
         <div role="status" style={{ position: "fixed", left: "50%", bottom: 24, transform: "translateX(-50%)", zIndex: 90, background: "#101827", color: "#fff", border: "1px solid #0090FF", borderRadius: 99, padding: "12px 18px", fontWeight: 800, fontSize: 14, boxShadow: "0 12px 30px rgba(0,0,0,.35)", maxWidth: "calc(100vw - 32px)", textAlign: "center" }}>
@@ -915,6 +937,15 @@ export default function App() {
           plan={orderState.plan}
           initialBrief={orderState.initialBrief}
           onClose={() => setOrderState(null)}
+        />
+      )}
+
+      {checkoutState.open && (
+        <PaystackCheckoutDialog
+          initialCallbackRef={checkoutState.callbackRef}
+          initialRequestCode={checkoutState.callbackRequestCode}
+          onRequestQuoteFirst={() => openOrder(PLANS[0])}
+          onClose={() => setCheckoutState({ open: false })}
         />
       )}
     </div>

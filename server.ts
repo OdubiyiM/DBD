@@ -2,6 +2,14 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleChatRequest } from './server/chatService';
+import {
+  getPaystackKeyState,
+  handlePaystackInvoiceLookup,
+  handlePaystackVerify,
+  handlePaystackWebhook,
+} from './server/paystackService';
+import { handleAdminRequest, handlePublicInquiryCreate } from './server/adminService';
+import { extractClientIp } from './server/httpHelpers';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -11,23 +19,118 @@ async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '16kb' }));
+
+  // Webhook MUST receive raw Buffer before express.json() parses the stream
+  app.post(
+    '/api/paystack/webhook',
+    express.raw({ type: 'application/json', limit: '64kb' }),
+    async (req, res) => {
+      const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      const result = await handlePaystackWebhook(rawBuf, req.headers['x-paystack-signature']);
+      if (result.headers) {
+        for (const [k, v] of Object.entries(result.headers)) {
+          res.setHeader(k, v);
+        }
+      }
+      res.status(result.status).json(result.body);
+    },
+  );
+
+  app.use(express.json({ limit: '32kb' }));
 
   app.get('/api/health', (_req, res) => {
+    const paystack = getPaystackKeyState();
     res.json({
       ok: true,
       aiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+      paystackMode: paystack.mode,
+      paystackTestConfigured: paystack.configured,
+      paystackLiveEnabled: paystack.liveEnabled,
+      durableStorageConfigured: paystack.durableStorageConfigured,
+      ownerAuthConfigured: paystack.ownerAuthConfigured,
     });
   });
 
   app.post('/api/chat', async (req, res) => {
-    const forwarded = req.headers['x-forwarded-for'];
-    const clientIp =
-      (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(',')[0]?.trim() ||
-      req.ip ||
-      'unknown';
-
+    const clientIp = extractClientIp(req);
     const result = await handleChatRequest(req.body, clientIp);
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/inquiries', async (req, res) => {
+    const result = await handlePublicInquiryCreate(req.body, extractClientIp(req));
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.all(['/api/admin', '/api/admin/{*splat}'], async (req, res) => {
+    const routePath = req.path.replace(/^\/api\/admin\/?/, '');
+    const query: Record<string, string | undefined> = {};
+    for (const [k, v] of Object.entries(req.query)) {
+      query[k] = Array.isArray(v) ? String(v[0] || '') : typeof v === 'string' ? v : undefined;
+    }
+    const result = await handleAdminRequest({
+      method: req.method,
+      routePath,
+      query,
+      body: req.body,
+      headers: req.headers,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    if (result.rawText !== undefined) {
+      res.status(result.status).send(result.rawText);
+      return;
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/paystack/invoice', async (req, res) => {
+    const rawRef = typeof req.query.ref === 'string' ? req.query.ref : '';
+    const scopedToken = typeof req.query.token === 'string' ? req.query.token : '';
+    const result = await handlePaystackInvoiceLookup(rawRef, extractClientIp(req), fetch, { scopedToken });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.get('/api/paystack/verify', async (req, res) => {
+    const target = {
+      reference: typeof req.query.reference === 'string' ? req.query.reference : '',
+      requestCode:
+        typeof req.query.requestCode === 'string'
+          ? req.query.requestCode
+          : typeof req.query.request_code === 'string'
+            ? req.query.request_code
+            : '',
+      invoiceNumber: typeof req.query.invoice === 'string' ? req.query.invoice : '',
+    };
+    const result = await handlePaystackVerify(target, extractClientIp(req));
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/paystack/verify', async (req, res) => {
+    const result = await handlePaystackVerify(req.body, extractClientIp(req));
     if (result.headers) {
       for (const [k, v] of Object.entries(result.headers)) {
         res.setHeader(k, v);

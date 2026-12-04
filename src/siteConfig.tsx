@@ -65,5 +65,62 @@ export const PLANS = PLANS_DATA.map((p) => ({
 
 export type Plan = (typeof PLANS)[number];
 
+export interface FeaturedProject {
+  id: string;
+  title: string;
+  category: string;
+  location: string;
+  statusLabel: string;
+  domain: string;
+  liveUrl: string;
+  sourceUrl: string;
+  summary: string;
+  siteHeadings: readonly string[];
+  screenshotAlt: string;
+}
+
+export const FEATURED_PROJECTS: readonly FeaturedProject[] = [
+  {
+    id: 'hitech-industrial',
+    title: 'Hi-Tech Industrial Maintenance LTD',
+    category: 'Industrial spare parts & bearings supplier',
+    location: 'Abeokuta, Nigeria',
+    statusLabel: 'Live Website',
+    domain: 'hitechidustrial.vercel.app',
+    liveUrl: 'https://hitechidustrial.vercel.app',
+    sourceUrl: 'https://github.com/OdubiyiM/Hi-Tech-Industrial',
+    summary:
+      'A business website showcasing industrial supplies, spare parts and bearings product information, and customer quote inquiries.',
+    siteHeadings: [
+      'Reliable Industrial Parts. Quality You Can Trust.',
+      'Spare Parts & Supplies',
+      'Easy Quote Requests',
+      'Tell us what you need',
+    ],
+    screenshotAlt:
+      'Screenshot of the live Hi-Tech Industrial Maintenance LTD website showing industrial spare parts and bearings information',
+  },
+  {
+    id: 'gentlemans-cut',
+    title: 'The Gentleman’s Cut',
+    category: 'Barbershop & grooming website project',
+    location: 'Lagos, Nigeria',
+    statusLabel: 'Live Project',
+    domain: 'gentlemans-cut2.vercel.app',
+    liveUrl: 'https://gentlemans-cut2.vercel.app/',
+    sourceUrl: 'https://github.com/OdubiyiM/Gentlemans-Cut2',
+    summary:
+      'A Lagos barbershop and grooming website project showcasing haircut & beard services, barber profiles, work gallery, and appointment booking (showcase build, not confirmed paid client work).',
+    siteHeadings: [
+      'Look Sharp. Feel Confident.',
+      'Premium Services',
+      'Our Barbers',
+      'Book Your Cut',
+    ],
+    screenshotAlt:
+      'Screenshot of The Gentleman’s Cut Lagos barbershop website project showing grooming services and appointment booking',
+  },
+];
+
 export const projects = PROJECTS_DATA;
 export type Project = (typeof projects)[number];
