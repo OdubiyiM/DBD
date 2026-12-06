@@ -69,7 +69,7 @@ export function InvoiceDocumentView({
 
       <article className="dbd-print-sheet" aria-label={isReceipt ? 'Verified Test Receipt' : 'Approved Test Invoice'}>
         <div className="dbd-print-watermark">
-          TEST MODE SANDBOX — NOT A REAL FINANCIAL CHARGE OR TAX DOCUMENT
+          TEST DOCUMENT — NO REAL PAYMENT
         </div>
 
         <header className="dbd-print-header">
@@ -132,7 +132,7 @@ export function InvoiceDocumentView({
             </p>
             {invoice.requestCode && (
               <p>
-                <strong>Paystack PRQ:</strong> <code>{invoice.requestCode}</code>
+                <strong>Payment reference:</strong> <code>{invoice.requestCode}</code>
               </p>
             )}
             {isReceipt && invoice.transactionRef && (
@@ -193,8 +193,8 @@ export function InvoiceDocumentView({
           <p>
             <ShieldCheck size={14} aria-hidden="true" />{' '}
             {isReceipt
-              ? 'Receipt issued strictly from server-side Paystack Test Mode verification (no real charge). No automatic email delivery is active.'
-              : 'Invoices are issued individually per agreed milestone (deposit and balance invoices are separate). Payment amounts are locked server-side in kobo.'}
+              ? 'Test payment confirmed. No real charge occurred.'
+              : 'Thank you for choosing Dara Digital Build. Please contact us for any questions about your invoice.'}
           </p>
         </footer>
       </article>
