@@ -890,7 +890,7 @@ export default function App() {
         <div className="wrap footer-privacy" id="privacy">
           <strong>Privacy &amp; billing</strong>
           <p>
-            We use the details you submit to respond to your enquiry, prepare your quote and manage your project. Invoices reflect the agreed work and payment terms. Card payments are handled by our payment provider; DBD does not collect card details. Online payments are currently being tested and are not yet available for real transactions. Contact us to discuss payment options.
+            Project requests you submit are stored securely and sent to Dara Digital Build so we can respond to your enquiry, prepare your quote and manage your project. Invoices reflect the agreed work and payment terms. Card payments are handled by our payment provider; DBD does not collect card details. Online payments are currently being tested and are not yet available for real transactions. Contact us to discuss payment options.
           </p>
         </div>
         <div className="wrap footer-bottom">© {new Date().getFullYear()} Dara Digital Build. All rights reserved.</div>

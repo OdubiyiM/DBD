@@ -150,6 +150,32 @@ export interface DbActivityEvent {
   created_at: string;
 }
 
+export type RequestNotificationStatus = 'sending' | 'sent' | 'failed';
+
+export interface DbRequestNotification {
+  id: string;
+  inquiry_id: string;
+  inquiry_reference: string;
+  status: RequestNotificationStatus;
+  ambiguous_delivery: boolean;
+  attempts: number;
+  recipient_email: string;
+  provider_message_id: string | null;
+  last_error: string | null;
+  claimed_at: string | null;
+  sent_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ClaimRequestNotificationResult {
+  available: boolean;
+  claimed: boolean;
+  status: RequestNotificationStatus | 'unconfigured';
+  ambiguousDelivery: boolean;
+  attempts: number;
+}
+
 export interface SupabaseEnvConfig {
   configured: boolean;
   authConfigured: boolean;
@@ -195,6 +221,7 @@ export interface DbdRepository {
   listClients(): Promise<DbClient[]>;
   getClientById(id: string): Promise<DbClient | null>;
   createClient(input: Omit<DbClient, 'id' | 'created_at' | 'updated_at'>): Promise<DbClient>;
+  updateClient(id: string, patch: Partial<DbClient>): Promise<DbClient | null>;
 
   // Projects
   listProjects(): Promise<DbProject[]>;
@@ -238,6 +265,20 @@ export interface DbdRepository {
   // Activity Log
   listActivity(limit?: number): Promise<DbActivityEvent[]>;
   recordActivity(entry: Omit<DbActivityEvent, 'id' | 'created_at'>): Promise<DbActivityEvent>;
+
+  // Request Email Notifications
+  claimRequestNotification(args: {
+    inquiryId: string;
+    inquiryReference: string;
+    recipientEmail: string;
+    allowAmbiguousRetry?: boolean;
+  }): Promise<ClaimRequestNotificationResult>;
+  markRequestNotificationSent(inquiryId: string, messageId: string): Promise<void>;
+  markRequestNotificationFailed(
+    inquiryId: string,
+    args: { error: string; ambiguousDelivery: boolean },
+  ): Promise<void>;
+  getRequestNotificationByInquiryId(inquiryId: string): Promise<DbRequestNotification | null>;
 }
 
 /**
@@ -312,6 +353,13 @@ export function createSupabaseRepository(cfg: SupabaseEnvConfig, fetchImpl: type
     async createClient(input) {
       const rows = await req<DbClient[]>('/clients', { method: 'POST', body: JSON.stringify(input) });
       return rows[0];
+    },
+    async updateClient(id, patch) {
+      const rows = await req<DbClient[]>(`/clients?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ ...patch, updated_at: new Date().toISOString() }),
+      });
+      return rows[0] || null;
     },
 
     async listProjects() {
@@ -434,6 +482,110 @@ export function createSupabaseRepository(cfg: SupabaseEnvConfig, fetchImpl: type
       const rows = await req<DbActivityEvent[]>('/activity_events', { method: 'POST', body: JSON.stringify(entry) });
       return rows[0];
     },
+
+    async claimRequestNotification(args) {
+      try {
+        if (args.allowAmbiguousRetry) {
+          const existing = await req<DbRequestNotification[]>(
+            `/request_notifications?inquiry_id=eq.${encodeURIComponent(args.inquiryId)}&limit=1`,
+          );
+          const row = existing[0];
+          if (row && row.status === 'failed' && row.ambiguous_delivery) {
+            await req<DbRequestNotification[]>(
+              `/request_notifications?inquiry_id=eq.${encodeURIComponent(args.inquiryId)}`,
+              {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  ambiguous_delivery: false,
+                  updated_at: new Date().toISOString(),
+                }),
+              },
+            );
+          }
+        }
+
+        const result = await req<{
+          claimed?: boolean;
+          status?: RequestNotificationStatus;
+          ambiguous_delivery?: boolean;
+          attempts?: number;
+        }>('/rpc/claim_request_notification', {
+          method: 'POST',
+          body: JSON.stringify({
+            p_inquiry_id: args.inquiryId,
+            p_inquiry_reference: args.inquiryReference,
+            p_recipient_email: args.recipientEmail,
+          }),
+        });
+        return {
+          available: true,
+          claimed: Boolean(result?.claimed),
+          status: result?.status || 'failed',
+          ambiguousDelivery: Boolean(result?.ambiguous_delivery),
+          attempts: Number(result?.attempts || 0),
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (
+          msg.includes('request_notifications') ||
+          msg.includes('claim_request_notification') ||
+          msg.includes('does not exist') ||
+          msg.includes('could not find the function') ||
+          msg.includes('pgrst202') ||
+          msg.includes('pgrst205') ||
+          msg.includes('404')
+        ) {
+          return {
+            available: false,
+            claimed: false,
+            status: 'unconfigured',
+            ambiguousDelivery: false,
+            attempts: 0,
+          };
+        }
+        throw err;
+      }
+    },
+    async markRequestNotificationSent(inquiryId, messageId) {
+      await req<DbRequestNotification[]>(
+        `/request_notifications?inquiry_id=eq.${encodeURIComponent(inquiryId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            status: 'sent',
+            ambiguous_delivery: false,
+            provider_message_id: messageId,
+            last_error: null,
+            sent_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          }),
+        },
+      );
+    },
+    async markRequestNotificationFailed(inquiryId, args) {
+      await req<DbRequestNotification[]>(
+        `/request_notifications?inquiry_id=eq.${encodeURIComponent(inquiryId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            status: 'failed',
+            ambiguous_delivery: args.ambiguousDelivery,
+            last_error: args.error.slice(0, 240),
+            updated_at: new Date().toISOString(),
+          }),
+        },
+      );
+    },
+    async getRequestNotificationByInquiryId(inquiryId) {
+      try {
+        const rows = await req<DbRequestNotification[]>(
+          `/request_notifications?inquiry_id=eq.${encodeURIComponent(inquiryId)}&limit=1`,
+        );
+        return rows[0] || null;
+      } catch {
+        return null;
+      }
+    },
   };
 }
 
@@ -451,6 +603,7 @@ export function createInMemoryTestRepository(): DbdRepository {
   const receipts: DbReceipt[] = [];
   const paymentEvents: DbPaymentEvent[] = [];
   const activityEvents: DbActivityEvent[] = [];
+  const requestNotifications: DbRequestNotification[] = [];
 
   return {
     async listInquiries() {
@@ -489,6 +642,12 @@ export function createInMemoryTestRepository(): DbdRepository {
       const now = new Date().toISOString();
       const row: DbClient = { ...input, id: crypto.randomUUID(), created_at: now, updated_at: now };
       clients.push(row);
+      return row;
+    },
+    async updateClient(id, patch) {
+      const row = clients.find((c) => c.id === id);
+      if (!row) return null;
+      Object.assign(row, patch, { updated_at: new Date().toISOString() });
       return row;
     },
 
@@ -651,6 +810,83 @@ export function createInMemoryTestRepository(): DbdRepository {
       const row: DbActivityEvent = { ...entry, id: crypto.randomUUID(), created_at: new Date().toISOString() };
       activityEvents.push(row);
       return row;
+    },
+
+    async claimRequestNotification(args) {
+      const now = new Date().toISOString();
+      const existing = requestNotifications.find((n) => n.inquiry_id === args.inquiryId);
+      if (!existing) {
+        const created: DbRequestNotification = {
+          id: crypto.randomUUID(),
+          inquiry_id: args.inquiryId,
+          inquiry_reference: args.inquiryReference,
+          status: 'sending',
+          ambiguous_delivery: false,
+          attempts: 1,
+          recipient_email: args.recipientEmail,
+          provider_message_id: null,
+          last_error: null,
+          claimed_at: now,
+          sent_at: null,
+          created_at: now,
+          updated_at: now,
+        };
+        requestNotifications.push(created);
+        return {
+          available: true,
+          claimed: true,
+          status: 'sending',
+          ambiguousDelivery: false,
+          attempts: 1,
+        };
+      }
+      if (args.allowAmbiguousRetry && existing.status === 'failed' && existing.ambiguous_delivery) {
+        existing.ambiguous_delivery = false;
+        existing.updated_at = now;
+      }
+      if (existing.status === 'failed' && !existing.ambiguous_delivery) {
+        existing.status = 'sending';
+        existing.attempts += 1;
+        existing.recipient_email = args.recipientEmail;
+        existing.claimed_at = now;
+        existing.updated_at = now;
+        return {
+          available: true,
+          claimed: true,
+          status: 'sending',
+          ambiguousDelivery: false,
+          attempts: existing.attempts,
+        };
+      }
+      return {
+        available: true,
+        claimed: false,
+        status: existing.status,
+        ambiguousDelivery: existing.ambiguous_delivery,
+        attempts: existing.attempts,
+      };
+    },
+    async markRequestNotificationSent(inquiryId, messageId) {
+      const row = requestNotifications.find((n) => n.inquiry_id === inquiryId);
+      if (!row) return;
+      const now = new Date().toISOString();
+      row.status = 'sent';
+      row.ambiguous_delivery = false;
+      row.provider_message_id = messageId;
+      row.last_error = null;
+      row.sent_at = now;
+      row.updated_at = now;
+    },
+    async markRequestNotificationFailed(inquiryId, args) {
+      const row = requestNotifications.find((n) => n.inquiry_id === inquiryId);
+      if (!row) return;
+      row.status = 'failed';
+      row.ambiguous_delivery = args.ambiguousDelivery;
+      row.last_error = args.error.slice(0, 240);
+      row.updated_at = new Date().toISOString();
+    },
+    async getRequestNotificationByInquiryId(inquiryId) {
+      return requestNotifications.find((n) => n.inquiry_id === inquiryId) || null;
     },
   };
 }

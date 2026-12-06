@@ -1,4 +1,4 @@
-import { ArrowLeft, Printer, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Download, Printer, ShieldCheck } from 'lucide-react';
 import { site } from '../siteConfig';
 
 export interface InvoiceLineItem {
@@ -41,6 +41,52 @@ export function formatNairaFromKobo(kobo: number): string {
   return `₦${Math.round(kobo / 100).toLocaleString('en-NG')}`;
 }
 
+export function escapeDocHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function downloadSafeHtmlDocument(filename: string, title: string, bodyHtml: string): void {
+  const doc = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${escapeDocHtml(title)}</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#F8FAFC;color:#101827;margin:0;padding:24px}
+  .sheet{max-width:760px;margin:0 auto;background:#fff;border:1px solid #CBD5E1;border-radius:14px;padding:24px}
+  .watermark{background:#FEF3C7;color:#92400E;border:1px solid #F59E0B;border-radius:8px;padding:8px 12px;font-size:12px;font-weight:800;text-align:center;margin-bottom:18px}
+  .head{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;border-bottom:1px solid #E2E8F0;padding-bottom:14px}
+  .badge{display:inline-block;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:800;background:#E0F2FE;color:#075985}
+  .badge.paid{background:#ECFDF5;color:#065F46}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:18px 0}
+  .grid h4{margin:0 0 6px;font-size:11px;text-transform:uppercase;color:#64748B}
+  .grid p{margin:3px 0;font-size:13.5px}
+  table{width:100%;border-collapse:collapse;margin:16px 0;font-size:13.5px}
+  th,td{border-bottom:1px solid #E2E8F0;padding:10px 8px;text-align:left}
+  th{background:#F8FAFC;font-size:12px;color:#475569;text-transform:uppercase}
+  .totals{display:grid;gap:6px;max-width:300px;margin-left:auto;margin-top:12px;font-size:14px}
+  .totals div{display:flex;justify-content:space-between}
+  .totals .bal{border-top:2px solid #101827;padding-top:6px;font-weight:800}
+  .foot{margin-top:20px;padding-top:12px;border-top:1px solid #E2E8F0;font-size:12px;color:#475569}
+</style>
+</head>
+<body><article class="sheet">${bodyHtml}</article></body>
+</html>`;
+  const blob = new Blob([doc], { type: 'text/html;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename.replace(/[^A-Za-z0-9_.-]/g, '_');
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 export function InvoiceDocumentView({
   invoice,
   mode,
@@ -56,15 +102,89 @@ export function InvoiceDocumentView({
     return null;
   }
 
+  function handleDownload() {
+    const docNum = isReceipt ? invoice.receiptNumber || invoice.invoiceNumber : invoice.invoiceNumber;
+    const rowsHtml = invoice.lineItems
+      .map(
+        (it) =>
+          `<tr><td><strong>${escapeDocHtml(it.name)}</strong>${
+            it.description ? `<br/><small>${escapeDocHtml(it.description)}</small>` : ''
+          }</td><td>${escapeDocHtml(it.quantity)}</td><td>${escapeDocHtml(
+            formatNairaFromKobo(it.unitAmountKobo),
+          )}</td><td>${escapeDocHtml(formatNairaFromKobo(it.lineTotalKobo))}</td></tr>`,
+      )
+      .join('');
+
+    const html = `
+      <div class="watermark">TEST MODE SANDBOX — NOT A REAL FINANCIAL CHARGE OR TAX DOCUMENT</div>
+      <div class="head">
+        <div>
+          <strong style="font-size:18px">&lt;D&gt; Dara Digital Build</strong>
+          <p style="margin:4px 0;font-size:13px;color:#475569">Build. Transform. Grow. · Nigeria · Remote services</p>
+          <p style="margin:0;font-size:12px;color:#64748B">${escapeDocHtml(site.email)} · WhatsApp: ${escapeDocHtml(site.whatsappDisplay)}</p>
+        </div>
+        <div style="text-align:right">
+          <span class="badge ${isReceipt ? 'paid' : ''}">${isReceipt ? 'VERIFIED TEST RECEIPT' : 'APPROVED PROJECT INVOICE'}</span>
+          <h3 style="margin:6px 0">${escapeDocHtml(docNum)}</h3>
+          <p style="margin:0;font-size:12px">Status: <strong>${escapeDocHtml(
+            invoice.status === 'paid' ? 'PAID (TEST VERIFIED)' : invoice.status.toUpperCase(),
+          )}</strong></p>
+        </div>
+      </div>
+      <div class="grid">
+        <div>
+          <h4>Billed To</h4>
+          <p><strong>${escapeDocHtml(invoice.customerName)}</strong></p>
+          <p>${escapeDocHtml(invoice.customerEmailLabel)}</p>
+        </div>
+        <div>
+          <h4>Invoice &amp; Stage</h4>
+          <p><strong>Invoice:</strong> ${escapeDocHtml(invoice.invoiceNumber)}</p>
+          ${isReceipt && invoice.receiptNumber ? `<p><strong>Receipt:</strong> ${escapeDocHtml(invoice.receiptNumber)}</p>` : ''}
+          <p><strong>Quote Ref:</strong> ${escapeDocHtml(invoice.quoteRef)}</p>
+          <p><strong>Stage:</strong> ${escapeDocHtml(invoice.paymentStage)}</p>
+        </div>
+        <div>
+          <h4>Dates &amp; References</h4>
+          <p><strong>Issued:</strong> ${escapeDocHtml(invoice.issuedAt)}</p>
+          <p><strong>Due:</strong> ${escapeDocHtml(invoice.dueDate)}</p>
+          ${invoice.requestCode ? `<p><strong>Paystack PRQ:</strong> ${escapeDocHtml(invoice.requestCode)}</p>` : ''}
+          ${isReceipt && invoice.transactionRef ? `<p><strong>Transaction Ref:</strong> ${escapeDocHtml(invoice.transactionRef)}</p>` : ''}
+          ${isReceipt && invoice.verifiedAt ? `<p><strong>Verified:</strong> ${escapeDocHtml(invoice.verifiedAt)}</p>` : ''}
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Item</th><th>Qty</th><th>Unit (${escapeDocHtml(invoice.currency)})</th><th>Total (${escapeDocHtml(invoice.currency)})</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      <div class="totals">
+        <div><span>Amount Due</span><strong>${escapeDocHtml(formatNairaFromKobo(invoice.amountDueKobo))}</strong></div>
+        <div><span>Paid (Test Verified)</span><strong>${escapeDocHtml(formatNairaFromKobo(invoice.amountPaidKobo))}</strong></div>
+        <div class="bal"><span>Balance</span><strong>${escapeDocHtml(formatNairaFromKobo(invoice.balanceKobo))}</strong></div>
+      </div>
+      <div class="foot">${
+        isReceipt
+          ? 'Receipt issued strictly from server-side Paystack Test Mode verification (no real charge).'
+          : 'Invoices are issued individually per agreed milestone in kobo.'
+      }</div>`;
+
+    downloadSafeHtmlDocument(`${docNum}.html`, `${docNum} — Dara Digital Build`, html);
+  }
+
   return (
     <div className="dbd-doc-wrapper">
       <div className="dbd-doc-toolbar no-print">
         <button type="button" className="btn btn-outline-dark" onClick={onBack}>
           <ArrowLeft size={16} aria-hidden="true" /> Back to Invoice Details
         </button>
-        <button type="button" className="btn btn-blue" onClick={() => window.print()}>
-          <Printer size={16} aria-hidden="true" /> Print / Save {isReceipt ? 'Receipt' : 'Invoice'} PDF
-        </button>
+        <div className="dbd-admin-btn-row">
+          <button type="button" className="btn btn-outline-dark" onClick={handleDownload}>
+            <Download size={16} aria-hidden="true" /> Download {isReceipt ? 'Receipt' : 'Invoice'} (.html)
+          </button>
+          <button type="button" className="btn btn-blue" onClick={() => window.print()}>
+            <Printer size={16} aria-hidden="true" /> Print / Save {isReceipt ? 'Receipt' : 'Invoice'} PDF
+          </button>
+        </div>
       </div>
 
       <article className="dbd-print-sheet" aria-label={isReceipt ? 'Verified Test Receipt' : 'Approved Test Invoice'}>

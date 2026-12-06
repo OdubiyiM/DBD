@@ -10,7 +10,17 @@ import {
   type ProjectStage,
 } from './supabaseAdapter.js';
 import { authenticateOwnerPassword, verifyOwnerRequest, type OwnerVerifier } from './adminAuth.js';
-import { getPaystackKeyState, issueScopedInvoiceToken, isAllowedPaystackHostedUrl } from './paystackService.js';
+import {
+  getPaystackKeyState,
+  issueScopedInvoiceToken,
+  isAllowedPaystackHostedUrl,
+} from './paystackService.js';
+import {
+  getSmtpConfigState,
+  sendInquiryNotificationEmail,
+  type MailTransporterLike,
+  type SmtpConfigState,
+} from './mailService.js';
 
 export interface AdminServiceResult {
   status: number;
@@ -97,10 +107,94 @@ function getRepoOrFail(repoOverride?: DbdRepository): { ok: true; repo: DbdRepos
   return { ok: true, repo: createSupabaseRepository(cfg) };
 }
 
+export interface InquiryMailOptions {
+  transporterOverride?: MailTransporterLike;
+  smtpConfigOverride?: SmtpConfigState;
+}
+
+async function deliverInquiryNotification(
+  repo: DbdRepository,
+  inquiry: Awaited<ReturnType<DbdRepository['createInquiry']>>,
+  options?: InquiryMailOptions & { actorEmail?: string; allowAmbiguousRetry?: boolean },
+): Promise<{
+  notificationStatus: 'sent' | 'pending';
+  ambiguousDelivery: boolean;
+  errorCode?: string;
+}> {
+  const cfg = options?.smtpConfigOverride ?? getSmtpConfigState();
+  const claim = await repo.claimRequestNotification({
+    inquiryId: inquiry.id,
+    inquiryReference: inquiry.reference,
+    recipientEmail: cfg.receiver,
+    allowAmbiguousRetry: options?.allowAmbiguousRetry,
+  });
+
+  if (!claim.available) {
+    try {
+      await repo.recordActivity({
+        actor_email: options?.actorEmail || 'public-website',
+        action: 'inquiry.notification_pending',
+        entity_type: 'inquiry',
+        entity_id: inquiry.reference,
+        summary: `Notification tracking migration pending for ${inquiry.reference}`,
+      });
+    } catch {
+      // Never block intake confirmation on secondary activity log
+    }
+    return { notificationStatus: 'pending', ambiguousDelivery: false, errorCode: 'MIGRATION_MISSING' };
+  }
+
+  if (!claim.claimed) {
+    if (claim.status === 'sent') {
+      return { notificationStatus: 'sent', ambiguousDelivery: false };
+    }
+    return {
+      notificationStatus: 'pending',
+      ambiguousDelivery: claim.ambiguousDelivery,
+    };
+  }
+
+  const sendResult = await sendInquiryNotificationEmail(inquiry, {
+    transporterOverride: options?.transporterOverride,
+    smtpConfigOverride: cfg,
+  });
+
+  if (sendResult.ok) {
+    await repo.markRequestNotificationSent(inquiry.id, sendResult.messageId);
+    await repo.recordActivity({
+      actor_email: options?.actorEmail || 'public-website',
+      action: 'inquiry.notification_sent',
+      entity_type: 'inquiry',
+      entity_id: inquiry.reference,
+      summary: `Sent request notification email for ${inquiry.reference}`,
+    });
+    return { notificationStatus: 'sent', ambiguousDelivery: false };
+  }
+
+  await repo.markRequestNotificationFailed(inquiry.id, {
+    error: sendResult.sanitizedError,
+    ambiguousDelivery: sendResult.ambiguousDelivery,
+  });
+  await repo.recordActivity({
+    actor_email: options?.actorEmail || 'public-website',
+    action: sendResult.unconfigured ? 'inquiry.notification_pending' : 'inquiry.notification_failed',
+    entity_type: 'inquiry',
+    entity_id: inquiry.reference,
+    summary: `${sendResult.unconfigured ? 'Pending' : 'Failed'} email notification for ${inquiry.reference} (${sendResult.errorCode}${sendResult.ambiguousDelivery ? ', ambiguous' : ''})`,
+  });
+
+  return {
+    notificationStatus: 'pending',
+    ambiguousDelivery: sendResult.ambiguousDelivery,
+    errorCode: sendResult.errorCode,
+  };
+}
+
 export async function handlePublicInquiryCreate(
   rawBody: unknown,
   clientIp = 'anonymous',
   repoOverride?: DbdRepository,
+  mailOptions?: InquiryMailOptions,
 ): Promise<AdminServiceResult> {
   const rate = checkInquiryRate(clientIp);
   if (!rate.allowed) {
@@ -184,8 +278,7 @@ export async function handlePublicInquiryCreate(
       body: {
         ok: false,
         error: 'storage_unconfigured',
-        fallbackRecommended: true,
-        message: 'Direct server inquiry intake is not connected yet — send via WhatsApp, email, or copy below.',
+        message: 'Project request intake storage is not configured on this server yet. Please try again later.',
       },
     };
   }
@@ -194,6 +287,7 @@ export async function handlePublicInquiryCreate(
   if (idempotencyKey) {
     const existing = await repo.getInquiryByIdempotencyKey(idempotencyKey);
     if (existing) {
+      const delivery = await deliverInquiryNotification(repo, existing, mailOptions);
       return {
         status: 200,
         body: {
@@ -201,7 +295,11 @@ export async function handlePublicInquiryCreate(
           deduplicated: true,
           reference: existing.reference,
           createdAt: existing.created_at,
-          message: `Inquiry ${existing.reference} was already received safely.`,
+          notificationStatus: delivery.notificationStatus,
+          message:
+            delivery.notificationStatus === 'sent'
+              ? `Request received. Reference ${existing.reference}.`
+              : `Request received with reference ${existing.reference}. Email notification is pending — no action is needed from you.`,
         },
       };
     }
@@ -234,6 +332,8 @@ export async function handlePublicInquiryCreate(
     summary: `New website inquiry ${created.reference} from ${created.business_name} (${created.plan_id})`,
   });
 
+  const delivery = await deliverInquiryNotification(repo, created, mailOptions);
+
   return {
     status: 201,
     body: {
@@ -241,7 +341,11 @@ export async function handlePublicInquiryCreate(
       deduplicated: false,
       reference: created.reference,
       createdAt: created.created_at,
-      message: `Inquiry ${created.reference} saved securely. You can still message DBD on WhatsApp for faster follow-up.`,
+      notificationStatus: delivery.notificationStatus,
+      message:
+        delivery.notificationStatus === 'sent'
+          ? `Request received. Reference ${created.reference}.`
+          : `Request received with reference ${created.reference}. Email notification is pending — no action is needed from you.`,
     },
   };
 }
@@ -254,6 +358,9 @@ export interface AdminRouteInput {
   headers: Record<string, string | string[] | undefined>;
   repoOverride?: DbdRepository;
   verifierOverride?: OwnerVerifier;
+  paystackFetchOverride?: typeof fetch;
+  transporterOverride?: MailTransporterLike;
+  smtpConfigOverride?: SmtpConfigState;
 }
 
 export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminServiceResult> {
@@ -646,6 +753,53 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
     return {
       status: 201,
       body: { ok: true, deduplicated: false, inquiry: updatedInq, client, project },
+    };
+  }
+
+  if (route === 'inquiries/retry-notification' && method === 'POST') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const inquiryId = typeof body.inquiryId === 'string' ? body.inquiryId.trim() : '';
+    if (!inquiryId) {
+      return { status: 400, body: { ok: false, error: 'missing_inquiry_id', message: 'inquiryId is required.' } };
+    }
+    const inq = await repo.getInquiryById(inquiryId);
+    if (!inq) return { status: 404, body: { ok: false, error: 'not_found', message: 'Inquiry not found.' } };
+
+    const existingNotif = await repo.getRequestNotificationByInquiryId(inq.id);
+    if (existingNotif?.status === 'sent') {
+      return {
+        status: 200,
+        body: { ok: true, alreadySent: true, notificationStatus: 'sent' },
+      };
+    }
+
+    const confirmNotInInbox = body.confirmNotInInbox === true;
+    if (existingNotif?.ambiguous_delivery && !confirmNotInInbox) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: 'ambiguous_delivery',
+          message:
+            'Previous SMTP send timed out or dropped mid-transfer. Check the owner inbox before retrying, or pass confirmNotInInbox: true.',
+        },
+      };
+    }
+
+    const delivery = await deliverInquiryNotification(repo, inq, {
+      transporterOverride: input.transporterOverride,
+      smtpConfigOverride: input.smtpConfigOverride,
+      actorEmail: owner.email,
+      allowAmbiguousRetry: confirmNotInInbox,
+    });
+    return {
+      status: delivery.notificationStatus === 'sent' ? 200 : 502,
+      body: {
+        ok: delivery.notificationStatus === 'sent',
+        notificationStatus: delivery.notificationStatus,
+        ambiguousDelivery: delivery.ambiguousDelivery,
+        errorCode: delivery.errorCode || null,
+      },
     };
   }
 

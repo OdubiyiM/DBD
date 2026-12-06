@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
-import { Check, Copy, MessageCircle, Mail, CheckCircle2 } from 'lucide-react';
-import { PLANS, site, waLink, type Plan } from '../siteConfig';
+import { Check, CheckCircle2, Clock3 } from 'lucide-react';
+import { PLANS, type Plan } from '../siteConfig';
 import { Modal } from './Shared';
 
 const OPTIONAL_FEATURES = [
@@ -31,6 +31,10 @@ export function OrderDialog({
 }) {
   const [chosen, setChosen] = useState<string>(plan.id);
   const selected = PLANS.find((p) => p.id === chosen) || plan;
+  const [business, setBusiness] = useState('');
+  const [name, setName] = useState('');
+  const [contact, setContact] = useState('');
+  const [existingUrl, setExistingUrl] = useState('');
   const [selectedFeatures, setSelectedFeatures] = useState<string[]>([]);
   const [targetDate, setTargetDate] = useState('');
   const [brief, setBrief] = useState(initialBrief);
@@ -38,15 +42,18 @@ export function OrderDialog({
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => makeIdempotencyKey());
   const [submitting, setSubmitting] = useState(false);
   const [savedRef, setSavedRef] = useState('');
+  const [notificationState, setNotificationState] = useState<'sent' | 'pending' | ''>('');
   const [error, setError] = useState('');
-  const [draft, setDraft] = useState('');
-  const [status, setStatus] = useState('');
+
+  function resetSubmissionForEdit() {
+    if (savedRef) setSavedRef('');
+    if (notificationState) setNotificationState('');
+    if (error) setError('');
+    setIdempotencyKey(makeIdempotencyKey());
+  }
 
   function toggleFeature(feat: string) {
-    setDraft('');
-    setSavedRef('');
-    setStatus('');
-    setIdempotencyKey(makeIdempotencyKey());
+    resetSubmissionForEdit();
     setSelectedFeatures((prev) =>
       prev.includes(feat) ? prev.filter((f) => f !== feat) : [...prev, feat],
     );
@@ -55,14 +62,14 @@ export function OrderDialog({
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (submitting) return;
-    const data = new FormData(e.currentTarget);
-    const business = String(data.get('business') ?? '').trim();
-    const name = String(data.get('name') ?? '').trim();
-    const contact = String(data.get('contact') ?? '').trim();
-    const existingUrl = String(data.get('url') ?? '').trim();
+
+    const cleanBusiness = business.trim();
+    const cleanName = name.trim();
+    const cleanContact = contact.trim();
+    const cleanUrl = existingUrl.trim();
     const projectBrief = brief.trim();
 
-    if (!business || !name || !contact || !projectBrief) {
+    if (!cleanBusiness || !cleanName || !cleanContact || !projectBrief) {
       setError('Please complete business name, your name, email or phone, and your project brief.');
       return;
     }
@@ -70,28 +77,16 @@ export function OrderDialog({
     setError('');
     setSubmitting(true);
 
-    const lines = [
-      'Hello DBD, I would like a quote.',
-      `Plan: ${selected.id} (${selected.price === 'Custom' ? 'custom quote' : `from ₦${selected.price}`})`,
-      `Business: ${business}`,
-      `Contact name: ${name}`,
-      `Contact: ${contact}`,
-      `Existing website: ${existingUrl || 'None provided'}`,
-      `Target launch date: ${targetDate || 'Flexible'}`,
-      ...(selectedFeatures.length > 0 ? [`Desired features: ${selectedFeatures.join(', ')}`] : []),
-      `Project brief: ${projectBrief}`,
-    ];
-
     try {
       const res = await fetch('/api/inquiries', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          businessName: business,
-          contactName: name,
-          contactInfo: contact,
+          businessName: cleanBusiness,
+          contactName: cleanName,
+          contactInfo: cleanContact,
           planId: selected.id,
-          existingUrl,
+          existingUrl: cleanUrl,
           targetDate,
           desiredFeatures: selectedFeatures,
           brief: projectBrief,
@@ -102,29 +97,31 @@ export function OrderDialog({
       const payload = (await res.json().catch(() => null)) as {
         ok?: boolean;
         reference?: string;
+        notificationStatus?: 'sent' | 'pending' | 'failed';
         message?: string;
       } | null;
 
       if (res.ok && payload?.ok && payload.reference) {
         setSavedRef(payload.reference);
-        setDraft([`Inquiry Ref: ${payload.reference}`, ...lines].join('\n'));
-        setStatus(
-          payload.message ||
-            `Inquiry saved with reference ${payload.reference}. You can also open WhatsApp or email below.`,
+        setNotificationState(
+          payload.notificationStatus === 'pending' || payload.notificationStatus === 'failed'
+            ? 'pending'
+            : 'sent',
         );
         return;
       }
 
       setSavedRef('');
-      setDraft(lines.join('\n'));
-      setStatus(
-        'Prepared on this device (direct server intake unavailable right now). Use WhatsApp, email, or copy below to send it to DBD.',
+      setNotificationState('');
+      setError(
+        payload?.message ||
+          'Unable to submit your request right now. Your details are still filled in — please try again.',
       );
     } catch {
       setSavedRef('');
-      setDraft(lines.join('\n'));
-      setStatus(
-        'Prepared on this device (direct server intake unavailable right now). Use WhatsApp, email, or copy below to send it to DBD.',
+      setNotificationState('');
+      setError(
+        'Network error while submitting your request. Your details are still filled in — please try again.',
       );
     } finally {
       setSubmitting(false);
@@ -132,28 +129,15 @@ export function OrderDialog({
   }
 
   return (
-    <Modal title="Prepare your order request" onClose={onClose}>
-      <form
-        className="order-form"
-        onChange={() => {
-          setDraft('');
-          setSavedRef('');
-          setStatus('');
-          setIdempotencyKey(makeIdempotencyKey());
-          if (error) setError('');
-        }}
-        onSubmit={handleSubmit}
-      >
+    <Modal title="Submit your project request" onClose={onClose}>
+      <form className="order-form" onSubmit={handleSubmit}>
         <label>
           Plan
           <select
             value={chosen}
             onChange={(e) => {
               setChosen(e.target.value);
-              setDraft('');
-              setSavedRef('');
-              setStatus('');
-              setIdempotencyKey(makeIdempotencyKey());
+              resetSubmissionForEdit();
             }}
           >
             {PLANS.map((p) => (
@@ -192,19 +176,58 @@ export function OrderDialog({
 
         <label>
           Business name
-          <input name="business" required maxLength={100} autoComplete="organization" />
+          <input
+            name="business"
+            required
+            maxLength={100}
+            autoComplete="organization"
+            value={business}
+            onChange={(e) => {
+              setBusiness(e.target.value);
+              resetSubmissionForEdit();
+            }}
+          />
         </label>
         <label>
           Your name
-          <input name="name" required maxLength={100} autoComplete="name" />
+          <input
+            name="name"
+            required
+            maxLength={100}
+            autoComplete="name"
+            value={name}
+            onChange={(e) => {
+              setName(e.target.value);
+              resetSubmissionForEdit();
+            }}
+          />
         </label>
         <label>
           Email or phone
-          <input name="contact" required maxLength={120} />
+          <input
+            name="contact"
+            required
+            maxLength={120}
+            value={contact}
+            onChange={(e) => {
+              setContact(e.target.value);
+              resetSubmissionForEdit();
+            }}
+          />
         </label>
         <label>
           Existing website (optional)
-          <input name="url" type="url" maxLength={250} placeholder="https://..." />
+          <input
+            name="url"
+            type="url"
+            maxLength={250}
+            placeholder="https://..."
+            value={existingUrl}
+            onChange={(e) => {
+              setExistingUrl(e.target.value);
+              resetSubmissionForEdit();
+            }}
+          />
         </label>
         <label>
           Target launch date (optional)
@@ -212,7 +235,10 @@ export function OrderDialog({
             name="targetDate"
             type="date"
             value={targetDate}
-            onChange={(e) => setTargetDate(e.target.value)}
+            onChange={(e) => {
+              setTargetDate(e.target.value);
+              resetSubmissionForEdit();
+            }}
           />
         </label>
 
@@ -240,7 +266,10 @@ export function OrderDialog({
             maxLength={1200}
             rows={4}
             value={brief}
-            onChange={(e) => setBrief(e.target.value)}
+            onChange={(e) => {
+              setBrief(e.target.value);
+              resetSubmissionForEdit();
+            }}
             placeholder="What would you like your website to do?"
           />
         </label>
@@ -252,11 +281,11 @@ export function OrderDialog({
         )}
 
         <p className="concept-note">
-          Submit saves your inquiry when DBD storage is connected, or prepares your draft locally for WhatsApp/email handoff. Never enter card or bank details here.
+          Your request is submitted directly to Dara Digital Build. Never enter card or bank details here.
         </p>
 
         <button className="btn btn-blue" type="submit" disabled={submitting}>
-          {submitting ? 'Submitting inquiry…' : 'Submit / Prepare request'}
+          {submitting ? 'Submitting request…' : 'Submit Request'}
         </button>
       </form>
 
@@ -265,59 +294,32 @@ export function OrderDialog({
           role="status"
           style={{
             marginTop: 14,
-            background: '#ECFDF5',
-            border: '1px solid #6EE7B7',
-            color: '#065F46',
-            borderRadius: 10,
-            padding: '10px 12px',
+            background: notificationState === 'pending' ? '#FFFBEB' : '#ECFDF5',
+            border: notificationState === 'pending' ? '1px solid #FCD34D' : '1px solid #6EE7B7',
+            color: notificationState === 'pending' ? '#92400E' : '#065F46',
+            borderRadius: 12,
+            padding: '12px 14px',
             display: 'flex',
-            alignItems: 'center',
-            gap: 8,
+            flexDirection: 'column',
+            gap: 4,
             fontSize: 13.5,
-            fontWeight: 700,
           }}
         >
-          <CheckCircle2 size={18} aria-hidden="true" />
-          <span>Saved Reference: {savedRef}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700 }}>
+            {notificationState === 'pending' ? (
+              <Clock3 size={18} aria-hidden="true" />
+            ) : (
+              <CheckCircle2 size={18} aria-hidden="true" />
+            )}
+            <span>Request received — Reference: {savedRef}</span>
+          </div>
+          <p style={{ margin: 0, lineHeight: 1.45 }}>
+            {notificationState === 'pending'
+              ? 'Your project request has been saved safely, and email notification delivery is pending on our side. No further action is needed from you.'
+              : 'Your project request has been received and delivered to Dara Digital Build. We will review it and follow up shortly.'}
+          </p>
         </div>
       )}
-
-      {draft && (
-        <div className="order-result">
-          <textarea aria-label="Prepared inquiry" readOnly value={draft} rows={8} />
-          {site.whatsapp && (
-            <a className="btn btn-blue" href={waLink(draft)} target="_blank" rel="noopener noreferrer">
-              <MessageCircle size={17} /> Open WhatsApp to send
-            </a>
-          )}
-          {site.email && (
-            <a
-              className="btn btn-outline-dark"
-              href={`mailto:${site.email}?subject=${encodeURIComponent(`DBD ${selected.id} inquiry`)}&body=${encodeURIComponent(draft)}`}
-            >
-              <Mail size={17} /> Open email to send
-            </a>
-          )}
-          <button
-            type="button"
-            className="btn btn-outline-dark"
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(draft);
-                setStatus('Copied to clipboard. Open WhatsApp or email to send when ready.');
-              } catch {
-                setStatus('Copy unavailable. Select and copy the prepared text manually.');
-              }
-            }}
-          >
-            <Copy size={17} /> Copy request
-          </button>
-        </div>
-      )}
-
-      <p role="status" className="order-status">
-        {status}
-      </p>
     </Modal>
   );
 }

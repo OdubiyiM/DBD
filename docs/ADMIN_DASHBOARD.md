@@ -32,6 +32,9 @@ Configure these in `.env.local` locally or Vercel **Project Settings → Environ
 - `PAYSTACK_MODE`: `test`
 - `PAYSTACK_TOKEN_SECRET`: Optional dedicated HMAC secret for signing customer scoped invoice tokens
 - `APP_BASE_URL`: Public origin used for callbacks and references
+- `DBD_SMTP_USER`: Gmail address used to send automatic order request notifications over TLS port `465`
+- `DBD_SMTP_APP_PASSWORD`: Google App Password for `DBD_SMTP_USER` (server-side secret only)
+- `DBD_REQUEST_RECEIVER`: Optional receiver email override (defaults to `odubiyidarasimi.work@gmail.com`)
 
 ## 4. Database Schema, Migration & Rollback
 - **Forward Migration**: `supabase/migrations/001_dbd_owner_v1.sql`
@@ -39,13 +42,29 @@ Configure these in `.env.local` locally or Vercel **Project Settings → Environ
 - **Rollback Migration**: `supabase/migrations/001_dbd_owner_v1.down.sql`
   - Cleanly drops tables, trigger, and helper functions if rolling back the V1.0 schema on a staging/dev database.
 
+- **Notification Tracking Migration**: `supabase/migrations/002_request_notifications.sql` (rollback: `002_request_notifications.down.sql`)
+  - Provisions `public.request_notifications` (service-role writes + owner-only read RLS) and `public.claim_request_notification(...)` atomic claim RPC preventing duplicate sends on concurrent retries and guarding ambiguous mid-transfer SMTP drops.
+
 ### Applying the Schema in Supabase
 1. Open **Supabase Dashboard → SQL Editor**.
 2. Paste and execute the full contents of `supabase/migrations/001_dbd_owner_v1.sql`.
-3. Create an owner user in **Authentication → Users** with email confirmation enabled, and add the exact lowercase email to `OWNER_ALLOWLIST_EMAILS` (and optionally insert into `public.owner_allowlist`).
+3. Paste and execute the full contents of `supabase/migrations/002_request_notifications.sql`.
+4. Create an owner user in **Authentication → Users** with email confirmation enabled, and add the exact lowercase email to `OWNER_ALLOWLIST_EMAILS` (and optionally insert into `public.owner_allowlist`).
+
+### Reconciling Pending or Failed Order Notification Emails
+1. Every valid customer submission is persisted in `public.inquiries` even if SMTP is unconfigured or fails transiently.
+2. In **DBD Studio → Inquiries** (or **Activity Log**), check for `inquiry.notification_pending` / `inquiry.notification_failed`, or query Supabase SQL:
+   ```sql
+   select i.reference, i.business_name, rn.status, rn.ambiguous_delivery, rn.attempts, rn.last_error
+   from public.inquiries i
+   left join public.request_notifications rn on rn.inquiry_id = i.id
+   where rn.id is null or rn.status <> 'sent'
+   order by i.created_at desc;
+   ```
+3. Once `DBD_SMTP_USER` and `DBD_SMTP_APP_PASSWORD` are configured, the owner can call `POST /api/admin/inquiries/retry-notification` with `{ "inquiryId": "<uuid>" }` (and `"confirmNotInInbox": true` only after verifying an ambiguous-delivery timeout did not already arrive in the inbox).
 
 ## 5. Route & API Inventory
-- `POST /api/inquiries` (Public): Validated website quote intake with honeypot (`websiteHp`), per-IP rate limiting, URL sanitization, and client `idempotencyKey` deduplication. Returns `503` with WhatsApp/email fallback notice when Supabase is not configured yet.
+- `POST /api/inquiries` (Public): Validated website quote intake with honeypot (`websiteHp`), per-IP rate limiting, URL sanitization, client `idempotencyKey` deduplication, and automatic owner email + `<reference>.json` notification delivery. Returns `Request received` confirmation even if notification is `pending` so no valid inquiry is lost.
 - `GET/POST/PATCH /api/admin` & `/api/admin/:path*`:
   - `GET auth/status`: Safe boolean readiness flags (no secret values or raw allowlist emails exposed publicly).
   - `POST auth/login` & `POST auth/logout`

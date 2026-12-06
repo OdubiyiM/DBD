@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import { Printer, RotateCcw } from 'lucide-react';
+import { Download, Printer, RotateCcw } from 'lucide-react';
+import { site } from '../siteConfig';
+import { downloadSafeHtmlDocument, escapeDocHtml } from '../components/InvoiceDocumentView';
 import {
   formatLagosDate,
   formatNgnFromKobo,
@@ -24,7 +26,34 @@ export function AdminPayments({
   const [selectedReceipt, setSelectedReceipt] = useState<AdminReceipt | null>(null);
   const [refundTarget, setRefundTarget] = useState<AdminPayment | null>(null);
   const [refundNaira, setRefundNaira] = useState('');
+  const [refundError, setRefundError] = useState('');
   const [busy, setBusy] = useState(false);
+
+  function downloadReceiptHtml(rec: AdminReceipt) {
+    const snap = rec.snapshot || {};
+    const html = `
+      <div class="watermark">TEST MODE RECEIPT — IMMUTABLE VERIFIED SNAPSHOT</div>
+      <div class="head">
+        <div>
+          <strong style="font-size:18px">&lt;D&gt; Dara Digital Build</strong>
+          <p style="margin:4px 0;font-size:13px;color:#475569">Payment Receipt Snapshot</p>
+          <p style="margin:0;font-size:12px;color:#64748B">${escapeDocHtml(site.email)} · ${escapeDocHtml(site.whatsappDisplay)}</p>
+        </div>
+        <div style="text-align:right">
+          <span class="badge paid">PAID (TEST)</span>
+          <h3 style="margin:6px 0">${escapeDocHtml(rec.receipt_number)}</h3>
+          <p style="margin:0;font-size:12px">Issued: ${escapeDocHtml(formatLagosDate(rec.issued_at, true))}</p>
+        </div>
+      </div>
+      <div class="grid">
+        <div><h4>Invoice Number</h4><p><strong>${escapeDocHtml(snap.invoiceNumber || '—')}</strong></p></div>
+        <div><h4>Quote Ref</h4><p><strong>${escapeDocHtml(snap.quoteRef || '—')}</strong></p></div>
+        <div><h4>Transaction Ref</h4><p><strong>${escapeDocHtml(snap.providerReference || '—')}</strong></p></div>
+        <div><h4>Amount Paid</h4><p><strong>${escapeDocHtml(formatNgnFromKobo(Number(snap.amountDueKobo) || 0))}</strong></p></div>
+      </div>
+      <div class="foot">Immutable receipt snapshot recorded after server-side Paystack Test Mode verification (no real charge).</div>`;
+    downloadSafeHtmlDocument(`${rec.receipt_number}.html`, `${rec.receipt_number} — Dara Digital Build`, html);
+  }
 
   return (
     <div className="dbd-admin-stack">
@@ -143,6 +172,9 @@ export function AdminPayments({
             <div className="dbd-admin-panel-head no-print">
               <h3>Immutable Branded Receipt — {selectedReceipt.receipt_number}</h3>
               <div className="dbd-admin-btn-row">
+                <button type="button" className="btn btn-outline-dark" onClick={() => downloadReceiptHtml(selectedReceipt)}>
+                  <Download size={15} /> Download (.html)
+                </button>
                 <button type="button" className="btn btn-outline-dark" onClick={() => window.print()}>
                   <Printer size={15} /> Print / PDF
                 </button>
@@ -204,18 +236,29 @@ export function AdminPayments({
                   min={1}
                   max={Math.round((refundTarget.amount_kobo - refundTarget.refunded_kobo) / 100)}
                   value={refundNaira}
-                  onChange={(e) => setRefundNaira(e.target.value)}
+                  onChange={(e) => {
+                    setRefundError('');
+                    setRefundNaira(e.target.value);
+                  }}
                 />
               </label>
+              {refundError && (
+                <p role="alert" className="field-error">
+                  {refundError}
+                </p>
+              )}
               <button
                 type="button"
                 className="btn btn-blue"
                 disabled={busy}
                 onClick={async () => {
                   setBusy(true);
+                  setRefundError('');
                   try {
                     await onRecordRefund(refundTarget.id, Math.round((Number(refundNaira) || 0) * 100));
                     setRefundTarget(null);
+                  } catch (err) {
+                    setRefundError(err instanceof Error ? err.message : 'Unable to record refund.');
                   } finally {
                     setBusy(false);
                   }

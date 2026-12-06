@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dbdgen-six.vercel.app/docs/request.schema.json",
+  "title": "DBD Website Project Request Attachment Schema",
+  "description": "Sanitized JSON record attached as <reference>.json on Dara Digital Build website order request email notifications.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reference",
+    "createdAt",
+    "businessName",
+    "contactName",
+    "contactInfo",
+    "planId",
+    "existingUrl",
+    "targetDate",
+    "desiredFeatures",
+    "brief"
+  ],
+  "properties": {
+    "reference": {
+      "type": "string",
+      "description": "Server-generated unique DBD inquiry reference.",
+      "pattern": "^DBD-INQ-[0-9]{6}-[A-F0-9]{6}$"
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "UTC ISO-8601 timestamp when the inquiry was saved."
+    },
+    "businessName": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 100
+    },
+    "contactName": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 100
+    },
+    "contactInfo": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 120,
+      "description": "Customer email address or phone/WhatsApp contact."
+    },
+    "planId": {
+      "type": "string",
+      "enum": ["Basic", "Business", "Pro", "Revamp"]
+    },
+    "existingUrl": {
+      "type": ["string", "null"],
+      "format": "uri",
+      "maxLength": 250
+    },
+    "targetDate": {
+      "type": ["string", "null"],
+      "format": "date"
+    },
+    "desiredFeatures": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 100
+      }
+    },
+    "brief": {
+      "type": "string",
+      "minLength": 5,
+      "maxLength": 1200
+    }
+  }
+}

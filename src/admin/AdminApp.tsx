@@ -127,6 +127,24 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
     setMobileOpen(false);
   }, []);
 
+  const clearWorkspaceState = useCallback(() => {
+    setAccessToken('');
+    setOwnerEmail('');
+    setOverview(null);
+    setInquiries([]);
+    setClients([]);
+    setProjects([]);
+    setInvoices([]);
+    setPayments([]);
+    setReceipts([]);
+    setActivity([]);
+    setAllowlistHints([]);
+    setLastTokenNotice(null);
+    setInvoiceProjectPreselect(null);
+    setNewInvoiceModal(false);
+    setErrorBanner('');
+  }, []);
+
   const apiFetch = useCallback(
     async (path: string, init: RequestInit = {}) => {
       const res = await fetch(`/api/admin/${path}`, {
@@ -138,16 +156,29 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
         },
       });
       if (res.status === 401 || res.status === 403) {
-        setAccessToken('');
-        setOwnerEmail('');
+        clearWorkspaceState();
         window.history.replaceState(null, '', '/admin/login');
         setRoute({ isLogin: true, section: 'overview' });
         throw new Error('Owner session expired or denied. Sign in again.');
       }
       return res;
     },
-    [accessToken],
+    [accessToken, clearWorkspaceState],
   );
+
+  async function readApiJsonOrThrow<T extends { ok?: boolean; message?: string }>(
+    res: Response,
+    fallbackMsg: string,
+  ): Promise<T> {
+    const data = (await res.json().catch(() => null)) as T | null;
+    if (!res.ok || data?.ok === false) {
+      const msg = data?.message || fallbackMsg;
+      setErrorBanner(msg);
+      throw new Error(msg);
+    }
+    setErrorBanner('');
+    return (data || {}) as T;
+  }
 
   const loadWorkspaceData = useCallback(async () => {
     if (!accessToken || sandboxMode) return;
@@ -254,10 +285,8 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
   }
 
   function handleLogout() {
-    setAccessToken('');
-    setOwnerEmail('');
+    clearWorkspaceState();
     setSandboxMode(false);
-    setOverview(null);
     window.history.replaceState(null, '', '/admin/login');
     setRoute({ isLogin: true, section: 'overview' });
   }
@@ -365,15 +394,23 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
       setErrorBanner('CSV download runs on live Supabase storage; inspect sample tables here in Sandbox mode.');
       return;
     }
-    const res = await apiFetch(`export?entity=${entity}`, { method: 'GET' });
-    const text = await res.text();
-    const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `dbd-${entity}-${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const res = await apiFetch(`export?entity=${entity}`, { method: 'GET' });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as { message?: string } | null;
+        throw new Error(errData?.message || `Unable to export ${entity} CSV.`);
+      }
+      const text = await res.text();
+      const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `dbd-${entity}-${new Date().toISOString().slice(0, 10)}.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : `Unable to export ${entity} CSV.`);
+    }
   }
 
   const sectionLabel = NAV_ITEMS.find((n) => n.id === route.section)?.label || 'Overview';
@@ -482,8 +519,16 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
           )}
 
           {errorBanner && (
-            <div className="field-error" style={{ marginBottom: 14 }} role="alert">
-              {errorBanner}
+            <div className="field-error dbd-admin-error-banner" style={{ marginBottom: 14 }} role="alert">
+              <span>{errorBanner}</span>
+              <button
+                type="button"
+                className="dbd-admin-link-btn"
+                onClick={() => setErrorBanner('')}
+                aria-label="Dismiss error message"
+              >
+                Dismiss
+              </button>
             </div>
           )}
 
@@ -549,7 +594,8 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                       }));
                       return;
                     }
-                    await apiFetch('inquiries', { method: 'POST', body: JSON.stringify(payload) });
+                    const res = await apiFetch('inquiries', { method: 'POST', body: JSON.stringify(payload) });
+                    await readApiJsonOrThrow(res, 'Could not log inquiry.');
                     await loadWorkspaceData();
                   }}
                   onUpdateStatus={async (id, status, ownerNotes) => {
@@ -562,7 +608,8 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                       }));
                       return;
                     }
-                    await apiFetch('inquiries', { method: 'PATCH', body: JSON.stringify({ id, status, ownerNotes }) });
+                    const res = await apiFetch('inquiries', { method: 'PATCH', body: JSON.stringify({ id, status, ownerNotes }) });
+                    await readApiJsonOrThrow(res, 'Could not update inquiry.');
                     await loadWorkspaceData();
                   }}
                   onConvert={async (payload) => {
@@ -608,7 +655,8 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                       }));
                       return;
                     }
-                    await apiFetch('inquiries/convert', { method: 'POST', body: JSON.stringify(payload) });
+                    const res = await apiFetch('inquiries/convert', { method: 'POST', body: JSON.stringify(payload) });
+                    await readApiJsonOrThrow(res, 'Could not convert inquiry.');
                     await loadWorkspaceData();
                   }}
                 />
@@ -635,7 +683,8 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                       }));
                       return;
                     }
-                    await apiFetch('projects', { method: 'PATCH', body: JSON.stringify({ id, ...patch }) });
+                    const res = await apiFetch('projects', { method: 'PATCH', body: JSON.stringify({ id, ...patch }) });
+                    await readApiJsonOrThrow(res, 'Could not update project.');
                     await loadWorkspaceData();
                   }}
                   onCreateInvoiceForProject={(proj) => {
@@ -784,10 +833,11 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                       });
                       return;
                     }
-                    await apiFetch('payments/refund', {
+                    const res = await apiFetch('payments/refund', {
                       method: 'POST',
                       body: JSON.stringify({ paymentId, refundKobo }),
                     });
+                    await readApiJsonOrThrow(res, 'Could not record refund adjustment.');
                     await loadWorkspaceData();
                   }}
                 />
