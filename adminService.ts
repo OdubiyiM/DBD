@@ -1,0 +1,1184 @@
+import crypto from 'node:crypto';
+import {
+  createSupabaseRepository,
+  getSupabaseEnvConfig,
+  type DbInvoiceStatus,
+  type DbPaymentStage,
+  type DbdRepository,
+  type InquirySource,
+  type InquiryStatus,
+  type ProjectStage,
+} from './supabaseAdapter.js';
+import { authenticateOwnerPassword, verifyOwnerRequest, type OwnerVerifier } from './adminAuth.js';
+import { getPaystackKeyState, issueScopedInvoiceToken, isAllowedPaystackHostedUrl } from './paystackService.js';
+
+export interface AdminServiceResult {
+  status: number;
+  headers?: Record<string, string>;
+  body: unknown;
+  rawText?: string;
+}
+
+const PUBLIC_INQUIRY_RATE = new Map<string, number[]>();
+const INQUIRY_WINDOW_MS = 10 * 60_000;
+const INQUIRY_MAX = 10;
+
+const ALLOWED_PLANS = new Set(['Basic', 'Business', 'Pro', 'Revamp']);
+const INQUIRY_STATUSES: ReadonlySet<InquiryStatus> = new Set(['new', 'contacted', 'qualified', 'converted', 'closed']);
+const INQUIRY_SOURCES: ReadonlySet<InquirySource> = new Set(['website_form', 'owner_manual', 'whatsapp_note', 'other']);
+const PROJECT_STAGES: ReadonlySet<ProjectStage> = new Set([
+  'agreed',
+  'in_progress',
+  'review',
+  'completed',
+  'on_hold',
+  'cancelled',
+]);
+const PAYMENT_STAGES: ReadonlySet<DbPaymentStage> = new Set(['deposit', 'balance', 'full', 'other']);
+const PRQ_RE = /^PRQ_[A-Za-z0-9]{4,40}$/;
+
+function checkInquiryRate(ip: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  const key = ip || 'anon';
+  const prev = (PUBLIC_INQUIRY_RATE.get(key) || []).filter((t) => now - t < INQUIRY_WINDOW_MS);
+  if (prev.length >= INQUIRY_MAX) {
+    const oldest = prev[0];
+    PUBLIC_INQUIRY_RATE.set(key, prev);
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((INQUIRY_WINDOW_MS - (now - oldest)) / 1000)) };
+  }
+  prev.push(now);
+  PUBLIC_INQUIRY_RATE.set(key, prev);
+  return { allowed: true };
+}
+
+export function sanitizeCsvCell(value: unknown): string {
+  const str = String(value ?? '').replace(/\r?\n/g, ' ');
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  if (/[",]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+function makeRef(prefix: string): string {
+  const datePart = new Date().toISOString().slice(2, 10).replace(/-/g, '');
+  const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `${prefix}-${datePart}-${rand}`;
+}
+
+function maskEmailAddress(email: string): string {
+  const at = email.indexOf('@');
+  if (at <= 1) return '***';
+  return `${email.slice(0, 2)}***@${email.slice(at + 1)}`;
+}
+
+function getRangeCutoff(range: string): Date | null {
+  const days = range === '7d' ? 7 : range === '30d' ? 30 : range === '90d' ? 90 : null;
+  if (!days) return null;
+  return new Date(Date.now() - days * 86_400_000);
+}
+
+function getRepoOrFail(repoOverride?: DbdRepository): { ok: true; repo: DbdRepository } | { ok: false; result: AdminServiceResult } {
+  if (repoOverride) return { ok: true, repo: repoOverride };
+  const cfg = getSupabaseEnvConfig();
+  if (!cfg.configured) {
+    return {
+      ok: false,
+      result: {
+        status: 503,
+        body: {
+          ok: false,
+          error: 'storage_unconfigured',
+          message: 'Durable Supabase storage is not configured on this server yet.',
+        },
+      },
+    };
+  }
+  return { ok: true, repo: createSupabaseRepository(cfg) };
+}
+
+export async function handlePublicInquiryCreate(
+  rawBody: unknown,
+  clientIp = 'anonymous',
+  repoOverride?: DbdRepository,
+): Promise<AdminServiceResult> {
+  const rate = checkInquiryRate(clientIp);
+  if (!rate.allowed) {
+    return {
+      status: 429,
+      headers: { 'Retry-After': String(rate.retryAfterSec ?? 30) },
+      body: {
+        ok: false,
+        error: 'rate_limited',
+        fallbackRecommended: true,
+        message: 'Too many inquiries from this connection. Please use WhatsApp or email directly.',
+      },
+    };
+  }
+
+  if (!rawBody || typeof rawBody !== 'object') {
+    return { status: 400, body: { ok: false, error: 'invalid_payload', message: 'Invalid inquiry payload.' } };
+  }
+
+  const body = rawBody as Record<string, unknown>;
+  // Honeypot trap for bots
+  const honeypot = typeof body.websiteHp === 'string' ? body.websiteHp.trim() : '';
+  if (honeypot.length > 0) {
+    return { status: 400, body: { ok: false, error: 'invalid_submission', message: 'Invalid inquiry submission.' } };
+  }
+
+  const businessName = typeof body.businessName === 'string' ? body.businessName.trim() : '';
+  const contactName = typeof body.contactName === 'string' ? body.contactName.trim() : '';
+  const contactInfo = typeof body.contactInfo === 'string' ? body.contactInfo.trim() : '';
+  const planId = typeof body.planId === 'string' && ALLOWED_PLANS.has(body.planId.trim()) ? body.planId.trim() : 'Basic';
+  const brief = typeof body.brief === 'string' ? body.brief.trim() : '';
+  const existingUrlRaw = typeof body.existingUrl === 'string' ? body.existingUrl.trim() : '';
+  const targetDateRaw = typeof body.targetDate === 'string' ? body.targetDate.trim() : '';
+  const idempotencyRaw = typeof body.idempotencyKey === 'string' ? body.idempotencyKey.trim() : '';
+
+  if (
+    businessName.length < 2 ||
+    businessName.length > 100 ||
+    contactName.length < 2 ||
+    contactName.length > 100 ||
+    contactInfo.length < 3 ||
+    contactInfo.length > 120 ||
+    brief.length < 5 ||
+    brief.length > 1200
+  ) {
+    return {
+      status: 400,
+      body: {
+        ok: false,
+        error: 'validation_error',
+        message: 'Please complete business name, your name, contact info, and a clear project brief.',
+      },
+    };
+  }
+
+  let existingUrl: string | null = null;
+  if (existingUrlRaw) {
+    try {
+      const u = new URL(existingUrlRaw);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+        return { status: 400, body: { ok: false, error: 'invalid_url', message: 'Existing website URL must use http or https.' } };
+      }
+      existingUrl = u.toString().slice(0, 250);
+    } catch {
+      return { status: 400, body: { ok: false, error: 'invalid_url', message: 'Existing website URL is invalid.' } };
+    }
+  }
+
+  const targetDate = /^\d{4}-\d{2}-\d{2}$/.test(targetDateRaw) ? targetDateRaw : null;
+  const desiredFeatures = Array.isArray(body.desiredFeatures)
+    ? body.desiredFeatures.filter((f): f is string => typeof f === 'string' && f.trim().length > 0).map((f) => f.trim().slice(0, 100)).slice(0, 8)
+    : [];
+
+  const idempotencyKey =
+    idempotencyRaw && /^[A-Za-z0-9_-]{12,80}$/.test(idempotencyRaw) ? idempotencyRaw : null;
+
+  const repoResult = getRepoOrFail(repoOverride);
+  if (!repoResult.ok) {
+    return {
+      status: 503,
+      body: {
+        ok: false,
+        error: 'storage_unconfigured',
+        fallbackRecommended: true,
+        message: 'Direct server inquiry intake is not connected yet — send via WhatsApp, email, or copy below.',
+      },
+    };
+  }
+  const { repo } = repoResult;
+
+  if (idempotencyKey) {
+    const existing = await repo.getInquiryByIdempotencyKey(idempotencyKey);
+    if (existing) {
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          deduplicated: true,
+          reference: existing.reference,
+          createdAt: existing.created_at,
+          message: `Inquiry ${existing.reference} was already received safely.`,
+        },
+      };
+    }
+  }
+
+  const reference = makeRef('DBD-INQ');
+  const created = await repo.createInquiry({
+    reference,
+    idempotency_key: idempotencyKey,
+    source: 'website_form',
+    status: 'new',
+    business_name: businessName,
+    contact_name: contactName,
+    contact_info: contactInfo,
+    plan_id: planId,
+    existing_url: existingUrl,
+    target_date: targetDate,
+    desired_features: desiredFeatures,
+    brief,
+    owner_notes: '',
+    converted_client_id: null,
+    converted_project_id: null,
+  });
+
+  await repo.recordActivity({
+    actor_email: 'public-website',
+    action: 'inquiry.created',
+    entity_type: 'inquiry',
+    entity_id: created.reference,
+    summary: `New website inquiry ${created.reference} from ${created.business_name} (${created.plan_id})`,
+  });
+
+  return {
+    status: 201,
+    body: {
+      ok: true,
+      deduplicated: false,
+      reference: created.reference,
+      createdAt: created.created_at,
+      message: `Inquiry ${created.reference} saved securely. You can still message DBD on WhatsApp for faster follow-up.`,
+    },
+  };
+}
+
+export interface AdminRouteInput {
+  method: string;
+  routePath: string;
+  query?: Record<string, string | undefined>;
+  body?: unknown;
+  headers: Record<string, string | string[] | undefined>;
+  repoOverride?: DbdRepository;
+  verifierOverride?: OwnerVerifier;
+}
+
+export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminServiceResult> {
+  const method = input.method.toUpperCase();
+  const route = input.routePath.replace(/^\/+|\/+$/g, '');
+  const query = input.query || {};
+  const isMutation = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+
+  // Public non-secret readiness status (booleans only)
+  if (route === 'auth/status' && method === 'GET') {
+    const supa = getSupabaseEnvConfig();
+    const paystack = getPaystackKeyState();
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        supabaseConfigured: supa.configured,
+        ownerAuthConfigured: supa.authConfigured,
+        paystackMode: paystack.mode,
+        paystackTestConfigured: paystack.configured,
+        paystackLiveEnabled: paystack.liveEnabled,
+        geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+      },
+    };
+  }
+
+  if (route === 'auth/login' && method === 'POST') {
+    const rec = input.body && typeof input.body === 'object' ? (input.body as Record<string, unknown>) : {};
+    const authResult = await authenticateOwnerPassword(rec.email, rec.password);
+    if (!authResult.ok) {
+      return {
+        status: authResult.status,
+        body: { ok: false, error: authResult.error, message: authResult.message },
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        accessToken: authResult.accessToken,
+        expiresIn: authResult.expiresIn,
+        email: authResult.email,
+      },
+    };
+  }
+
+  if (route === 'auth/logout' && method === 'POST') {
+    return { status: 200, body: { ok: true } };
+  }
+
+  // ALL remaining /api/admin/* endpoints fail closed unless owner JWT + allowlist verify cleanly
+  const verifier: OwnerVerifier = input.verifierOverride
+    ? input.verifierOverride
+    : (hdrs, opts) => verifyOwnerRequest(hdrs, opts);
+
+  const authCheck = await verifier(input.headers, { isMutation });
+  if (!authCheck.ok) {
+    return {
+      status: authCheck.status,
+      body: {
+        ok: false,
+        error: authCheck.error,
+        message: authCheck.message,
+      },
+    };
+  }
+
+  const owner = authCheck.session;
+  if (route === 'auth/session' && method === 'GET') {
+    return { status: 200, body: { ok: true, owner } };
+  }
+
+  const repoRes = getRepoOrFail(input.repoOverride);
+  if (!repoRes.ok) return repoRes.result;
+  const { repo } = repoRes;
+
+  // 1. OVERVIEW & KPI RECONCILIATION
+  if ((route === '' || route === 'overview') && method === 'GET') {
+    const range = query.range || '30d';
+    const cutoff = getRangeCutoff(range);
+
+    const [inquiries, clients, projects, invoices, payments, receipts, activity] = await Promise.all([
+      repo.listInquiries(),
+      repo.listClients(),
+      repo.listProjects(),
+      repo.listInvoices(),
+      repo.listPayments(),
+      repo.listReceipts(),
+      repo.listActivity(12),
+    ]);
+
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+    const receiptByInv = new Map(receipts.map((r) => [r.invoice_id, r]));
+
+    // KPIs matching exact specification:
+    const newInquiries = inquiries.filter((i) => i.status === 'new').length;
+    const activeProjects = projects.filter(
+      (p) => p.stage === 'agreed' || p.stage === 'in_progress' || p.stage === 'review',
+    ).length;
+
+    const verifiedPaymentsInPeriod = payments.filter((p) => {
+      if (p.status !== 'succeeded' && p.status !== 'refunded') return false;
+      if (!cutoff) return true;
+      const dt = new Date(p.verified_at || p.created_at);
+      return !Number.isNaN(dt.getTime()) && dt >= cutoff;
+    });
+
+    const paymentsReceivedKobo = verifiedPaymentsInPeriod.reduce(
+      (sum, p) => sum + Math.max(0, p.amount_kobo - p.refunded_kobo),
+      0,
+    );
+
+    const issuedInvoices = invoices.filter((inv) => inv.status !== 'void' && inv.status !== 'draft');
+    const outstandingInvoicesKobo = issuedInvoices.reduce((sum, inv) => sum + Math.max(0, inv.balance_kobo), 0);
+
+    // Reconciliation math
+    const totalVerifiedPaymentsKobo = payments
+      .filter((p) => p.status === 'succeeded' || p.status === 'refunded')
+      .reduce((sum, p) => sum + p.amount_kobo, 0);
+    const totalRefundedKobo = payments
+      .filter((p) => p.status === 'succeeded' || p.status === 'refunded')
+      .reduce((sum, p) => sum + p.refunded_kobo, 0);
+    const netPaymentsReceivedKobo = totalVerifiedPaymentsKobo - totalRefundedKobo;
+
+    const totalIssuedDueKobo = issuedInvoices.reduce((sum, inv) => sum + inv.amount_due_kobo, 0);
+    const totalIssuedPaidKobo = issuedInvoices.reduce((sum, inv) => sum + inv.amount_paid_kobo, 0);
+    const invoiceBalanceDiscrepancies = invoices.filter(
+      (inv) => inv.amount_paid_kobo + inv.balance_kobo !== inv.amount_due_kobo,
+    ).length;
+
+    const pipeline = (['new', 'contacted', 'qualified', 'converted', 'closed'] as InquiryStatus[]).map((st) => ({
+      status: st,
+      count: inquiries.filter((i) => i.status === st).length,
+    }));
+
+    const recentInvoices = invoices.slice(0, 8).map((inv) => ({
+      ...inv,
+      clientName: clientMap.get(inv.client_id)?.business_name || 'Client',
+      receiptNumber: receiptByInv.get(inv.id)?.receipt_number || null,
+    }));
+
+    const supa = getSupabaseEnvConfig();
+    const paystack = getPaystackKeyState();
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        range,
+        kpis: {
+          newInquiries,
+          activeProjects,
+          paymentsReceivedKobo,
+          outstandingInvoicesKobo,
+        },
+        pipeline,
+        collection: {
+          totalIssuedDueKobo,
+          totalIssuedPaidKobo,
+          outstandingInvoicesKobo,
+          progressPercent:
+            totalIssuedDueKobo > 0 ? Math.min(100, Math.round((totalIssuedPaidKobo / totalIssuedDueKobo) * 100)) : 0,
+        },
+        reconciliation: {
+          totalVerifiedPaymentsKobo,
+          totalRefundedKobo,
+          netPaymentsReceivedKobo,
+          totalIssuedPaidKobo,
+          invoiceBalanceDiscrepancies,
+          ledgerBalanced: invoiceBalanceDiscrepancies === 0 && netPaymentsReceivedKobo === totalIssuedPaidKobo,
+        },
+        recentInvoices,
+        recentActivity: activity,
+        integrations: {
+          supabaseConfigured: supa.configured,
+          ownerAuthConfigured: supa.authConfigured,
+          allowlistCount: supa.allowlistEmails.length,
+          paystackMode: paystack.mode,
+          paystackTestConfigured: paystack.configured,
+          paystackLiveEnabled: paystack.liveEnabled,
+          geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+        },
+      },
+    };
+  }
+
+  // 2. INQUIRIES LIST / CREATE / UPDATE / CONVERT
+  if (route === 'inquiries' && method === 'GET') {
+    const [inquiries, projects] = await Promise.all([repo.listInquiries(), repo.listProjects()]);
+    const projectMap = new Map(projects.map((p) => [p.id, p]));
+    const search = (query.q || '').trim().toLowerCase();
+    const statusFilter = (query.status || '').trim().toLowerCase();
+
+    const filtered = inquiries.filter((inq) => {
+      if (statusFilter && statusFilter !== 'all' && inq.status !== statusFilter) return false;
+      if (search) {
+        const hay = `${inq.reference} ${inq.business_name} ${inq.contact_name} ${inq.contact_info} ${inq.plan_id}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    });
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        inquiries: filtered.map((inq) => ({
+          ...inq,
+          convertedProject: inq.converted_project_id ? projectMap.get(inq.converted_project_id) || null : null,
+        })),
+      },
+    };
+  }
+
+  if (route === 'inquiries' && method === 'POST') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const businessName = typeof body.businessName === 'string' ? body.businessName.trim() : '';
+    const contactName = typeof body.contactName === 'string' ? body.contactName.trim() : '';
+    const contactInfo = typeof body.contactInfo === 'string' ? body.contactInfo.trim() : '';
+    const planId = typeof body.planId === 'string' && ALLOWED_PLANS.has(body.planId.trim()) ? body.planId.trim() : 'Basic';
+    const source: InquirySource =
+      typeof body.source === 'string' && INQUIRY_SOURCES.has(body.source as InquirySource)
+        ? (body.source as InquirySource)
+        : 'owner_manual';
+    const brief = typeof body.brief === 'string' ? body.brief.trim() : '';
+    const ownerNotes = typeof body.ownerNotes === 'string' ? body.ownerNotes.trim().slice(0, 1200) : '';
+
+    if (businessName.length < 2 || contactName.length < 2 || contactInfo.length < 3 || brief.length < 3) {
+      return {
+        status: 400,
+        body: { ok: false, error: 'validation_error', message: 'Business name, contact name, contact info, and brief are required.' },
+      };
+    }
+
+    const reference = makeRef('DBD-INQ');
+    const created = await repo.createInquiry({
+      reference,
+      idempotency_key: null,
+      source,
+      status: 'new',
+      business_name: businessName,
+      contact_name: contactName,
+      contact_info: contactInfo,
+      plan_id: planId,
+      existing_url: typeof body.existingUrl === 'string' && body.existingUrl.trim() ? body.existingUrl.trim().slice(0, 250) : null,
+      target_date: typeof body.targetDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.targetDate) ? body.targetDate : null,
+      desired_features: [],
+      brief,
+      owner_notes: ownerNotes,
+      converted_client_id: null,
+      converted_project_id: null,
+    });
+
+    await repo.recordActivity({
+      actor_email: owner.email,
+      action: 'inquiry.manual_created',
+      entity_type: 'inquiry',
+      entity_id: created.reference,
+      summary: `Logged inquiry ${created.reference} for ${created.business_name}`,
+    });
+
+    return { status: 201, body: { ok: true, inquiry: created } };
+  }
+
+  if (route === 'inquiries' && method === 'PATCH') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    if (!id) return { status: 400, body: { ok: false, error: 'missing_id', message: 'Inquiry id is required.' } };
+
+    const existing = await repo.getInquiryById(id);
+    if (!existing) return { status: 404, body: { ok: false, error: 'not_found', message: 'Inquiry not found.' } };
+
+    const patch: Partial<typeof existing> = {};
+    if (typeof body.status === 'string') {
+      if (!INQUIRY_STATUSES.has(body.status as InquiryStatus)) {
+        return { status: 400, body: { ok: false, error: 'invalid_status', message: 'Invalid inquiry status.' } };
+      }
+      patch.status = body.status as InquiryStatus;
+    }
+    if (typeof body.ownerNotes === 'string') {
+      patch.owner_notes = body.ownerNotes.trim().slice(0, 2000);
+    }
+
+    const updated = await repo.updateInquiry(id, patch);
+    await repo.recordActivity({
+      actor_email: owner.email,
+      action: 'inquiry.updated',
+      entity_type: 'inquiry',
+      entity_id: existing.reference,
+      summary: `Updated inquiry ${existing.reference}${patch.status ? ` -> ${patch.status}` : ''}`,
+    });
+
+    return { status: 200, body: { ok: true, inquiry: updated } };
+  }
+
+  if (route === 'inquiries/convert' && method === 'POST') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const inquiryId = typeof body.inquiryId === 'string' ? body.inquiryId.trim() : '';
+    if (!inquiryId) {
+      return { status: 400, body: { ok: false, error: 'missing_inquiry_id', message: 'inquiryId is required.' } };
+    }
+
+    const inq = await repo.getInquiryById(inquiryId);
+    if (!inq) return { status: 404, body: { ok: false, error: 'not_found', message: 'Inquiry not found.' } };
+
+    // Single idempotent conversion guarantee
+    if (inq.converted_project_id) {
+      const [existingProj, existingClient] = await Promise.all([
+        repo.getProjectById(inq.converted_project_id),
+        inq.converted_client_id ? repo.getClientById(inq.converted_client_id) : Promise.resolve(null),
+      ]);
+      if (existingProj) {
+        return {
+          status: 200,
+          body: { ok: true, deduplicated: true, client: existingClient, project: existingProj },
+        };
+      }
+    }
+
+    const existingByInquiry = await repo.getProjectByInquiryId(inq.id);
+    if (existingByInquiry) {
+      const existingClient = await repo.getClientById(existingByInquiry.client_id);
+      return {
+        status: 200,
+        body: { ok: true, deduplicated: true, client: existingClient, project: existingByInquiry },
+      };
+    }
+
+    const approvedQuoteKobo = Math.trunc(Number(body.approvedQuoteKobo));
+    if (!Number.isFinite(approvedQuoteKobo) || approvedQuoteKobo < 0) {
+      return {
+        status: 400,
+        body: { ok: false, error: 'invalid_quote_kobo', message: 'Approved quote amount in kobo must be 0 or greater.' },
+      };
+    }
+
+    const stage: ProjectStage =
+      typeof body.stage === 'string' && PROJECT_STAGES.has(body.stage as ProjectStage)
+        ? (body.stage as ProjectStage)
+        : 'agreed';
+
+    const title =
+      typeof body.title === 'string' && body.title.trim().length >= 2
+        ? body.title.trim().slice(0, 140)
+        : `${inq.business_name} (${inq.plan_id})`;
+    const scopeSummary =
+      typeof body.scopeSummary === 'string' ? body.scopeSummary.trim().slice(0, 1500) : inq.brief;
+    const nextAction =
+      typeof body.nextAction === 'string' ? body.nextAction.trim().slice(0, 300) : 'Confirm agreed quote & milestone invoice';
+    const dueDate =
+      typeof body.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate) ? body.dueDate : inq.target_date;
+
+    const emailMatch = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inq.contact_info) ? inq.contact_info : null;
+    const client = await repo.createClient({
+      business_name: inq.business_name,
+      contact_name: inq.contact_name,
+      email: emailMatch,
+      phone: emailMatch ? null : inq.contact_info,
+      notes: inq.owner_notes,
+    });
+
+    const project = await repo.createProject({
+      reference: makeRef('DBD-PRJ'),
+      inquiry_id: inq.id,
+      client_id: client.id,
+      title,
+      stage,
+      approved_quote_kobo: approvedQuoteKobo,
+      currency: 'NGN',
+      scope_summary: scopeSummary,
+      next_action: nextAction,
+      due_date: dueDate,
+      mode: 'test',
+    });
+
+    const updatedInq = await repo.updateInquiry(inq.id, {
+      status: 'converted',
+      converted_client_id: client.id,
+      converted_project_id: project.id,
+    });
+
+    await repo.recordActivity({
+      actor_email: owner.email,
+      action: 'inquiry.converted',
+      entity_type: 'project',
+      entity_id: project.reference,
+      summary: `Converted ${inq.reference} -> Project ${project.reference} (${client.business_name})`,
+    });
+
+    return {
+      status: 201,
+      body: { ok: true, deduplicated: false, inquiry: updatedInq, client, project },
+    };
+  }
+
+  // 3. PROJECTS LIST & UPDATE
+  if (route === 'projects' && method === 'GET') {
+    const [projects, clients, invoices] = await Promise.all([
+      repo.listProjects(),
+      repo.listClients(),
+      repo.listInvoices(),
+    ]);
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        clients,
+        projects: projects.map((p) => ({
+          ...p,
+          client: clientMap.get(p.client_id) || null,
+          invoiceCount: invoices.filter((inv) => inv.project_id === p.id).length,
+        })),
+      },
+    };
+  }
+
+  if (route === 'projects' && method === 'PATCH') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    const existing = id ? await repo.getProjectById(id) : null;
+    if (!existing) return { status: 404, body: { ok: false, error: 'not_found', message: 'Project not found.' } };
+
+    const patch: Partial<typeof existing> = {};
+    if (typeof body.stage === 'string') {
+      if (!PROJECT_STAGES.has(body.stage as ProjectStage)) {
+        return { status: 400, body: { ok: false, error: 'invalid_stage', message: 'Invalid project stage.' } };
+      }
+      patch.stage = body.stage as ProjectStage;
+    }
+    if (body.approvedQuoteKobo !== undefined) {
+      const kobo = Math.trunc(Number(body.approvedQuoteKobo));
+      if (!Number.isFinite(kobo) || kobo < 0) {
+        return { status: 400, body: { ok: false, error: 'invalid_quote_kobo', message: 'Quote kobo must be non-negative.' } };
+      }
+      patch.approved_quote_kobo = kobo;
+    }
+    if (typeof body.nextAction === 'string') patch.next_action = body.nextAction.trim().slice(0, 300);
+    if (typeof body.scopeSummary === 'string') patch.scope_summary = body.scopeSummary.trim().slice(0, 1500);
+    if (typeof body.dueDate === 'string') {
+      patch.due_date = /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate) ? body.dueDate : null;
+    }
+
+    const updated = await repo.updateProject(id, patch);
+    await repo.recordActivity({
+      actor_email: owner.email,
+      action: 'project.updated',
+      entity_type: 'project',
+      entity_id: existing.reference,
+      summary: `Updated project ${existing.reference}${patch.stage ? ` -> ${patch.stage}` : ''}`,
+    });
+    return { status: 200, body: { ok: true, project: updated } };
+  }
+
+  // 4. INVOICES LIST, CREATE, ISSUE/FREEZE/VOID/REISSUE
+  if (route === 'invoices' && method === 'GET') {
+    const [invoices, items, clients, projects, receipts] = await Promise.all([
+      repo.listInvoices(),
+      repo.listAllInvoiceItems(),
+      repo.listClients(),
+      repo.listProjects(),
+      repo.listReceipts(),
+    ]);
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+    const projectMap = new Map(projects.map((p) => [p.id, p]));
+    const receiptByInv = new Map(receipts.map((r) => [r.invoice_id, r]));
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        clients,
+        projects,
+        invoices: invoices.map((inv) => ({
+          ...inv,
+          items: items.filter((it) => it.invoice_id === inv.id),
+          client: clientMap.get(inv.client_id) || null,
+          project: inv.project_id ? projectMap.get(inv.project_id) || null : null,
+          receipt: receiptByInv.get(inv.id) || null,
+        })),
+      },
+    };
+  }
+
+  if (route === 'invoices' && method === 'POST') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const requestedMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : 'test';
+    if (requestedMode !== 'test') {
+      return {
+        status: 403,
+        body: { ok: false, error: 'live_mode_blocked', message: 'Only Paystack Test Mode invoices are enabled in V1.0.' },
+      };
+    }
+
+    const clientId = typeof body.clientId === 'string' ? body.clientId.trim() : '';
+    const projectId = typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
+    let client = clientId ? await repo.getClientById(clientId) : null;
+    const draftClient = body.newClient && typeof body.newClient === 'object' ? body.newClient as Record<string, unknown> : null;
+    const field = (key: string, max: number) => typeof draftClient?.[key] === 'string' ? String(draftClient[key]).trim().slice(0, max) : '';
+    if (!client && (clientId || !draftClient || !field('businessName', 140) || !field('contactName', 140) || (!field('email', 254) && !field('phone', 40)))) {
+      return { status: 400, body: { ok: false, error: 'invalid_client', message: 'Select a client or enter their name, business and email or phone.' } };
+    }
+    if (!client && field('email', 254) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(field('email', 254))) {
+      return { status: 400, body: { ok: false, error: 'invalid_email', message: 'Enter a valid email address.' } };
+    }
+
+    const project = projectId ? await repo.getProjectById(projectId) : null;
+    if (projectId && (!project || !client || project.client_id !== client.id)) {
+      return { status: 400, body: { ok: false, error: 'invalid_project', message: 'Linked project not found.' } };
+    }
+
+    const paymentStage: DbPaymentStage =
+      typeof body.paymentStage === 'string' && PAYMENT_STAGES.has(body.paymentStage as DbPaymentStage)
+        ? (body.paymentStage as DbPaymentStage)
+        : 'full';
+    const stageLabel =
+      typeof body.stageLabel === 'string' && body.stageLabel.trim()
+        ? body.stageLabel.trim().slice(0, 120)
+        : paymentStage === 'deposit'
+          ? 'Owner-Approved Deposit Invoice'
+          : paymentStage === 'balance'
+            ? 'Owner-Approved Balance Invoice'
+            : paymentStage === 'full'
+              ? 'Full-Scope Agreed Invoice'
+              : 'Custom Milestone Invoice';
+
+    const quoteRef =
+      typeof body.quoteRef === 'string' && body.quoteRef.trim()
+        ? body.quoteRef.trim().toUpperCase().slice(0, 60)
+        : project?.reference || makeRef('DBD-Q');
+
+    const rawItems = Array.isArray(body.lineItems) ? body.lineItems : [];
+    if (rawItems.length === 0 || rawItems.length > 20) {
+      return { status: 400, body: { ok: false, error: 'invalid_line_items', message: 'Include 1 to 20 line items.' } };
+    }
+
+    let computedTotal = 0;
+    const parsedItems: Array<{ name: string; description: string; quantity: number; unit_amount_kobo: number; line_total_kobo: number; sort_order: number }> = [];
+    for (let idx = 0; idx < rawItems.length; idx++) {
+      const raw = rawItems[idx] as Record<string, unknown>;
+      const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 140) : '';
+      const description = typeof raw.description === 'string' ? raw.description.trim().slice(0, 300) : '';
+      const quantity = Math.trunc(Number(raw.quantity));
+      const unitKobo = Math.trunc(Number(raw.unitAmountKobo));
+      if (!name || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(unitKobo) || unitKobo <= 0) {
+        return {
+          status: 400,
+          body: { ok: false, error: 'invalid_line_item', message: `Line item ${idx + 1} needs a name, positive quantity, and positive kobo amount.` },
+        };
+      }
+      const lineTotal = quantity * unitKobo;
+      computedTotal += lineTotal;
+      parsedItems.push({
+        sort_order: idx,
+        name,
+        description,
+        quantity,
+        unit_amount_kobo: unitKobo,
+        line_total_kobo: lineTotal,
+      });
+    }
+
+    if (body.expectedTotalKobo !== undefined && Math.trunc(Number(body.expectedTotalKobo)) !== computedTotal) {
+      return {
+        status: 409,
+        body: { ok: false, error: 'amount_mismatch', message: 'Line items total does not match expected kobo amount.' },
+      };
+    }
+
+    const requestCodeRaw = typeof body.paystackRequestCode === 'string' ? body.paystackRequestCode.trim() : '';
+    if (requestCodeRaw && !PRQ_RE.test(requestCodeRaw)) {
+      return {
+        status: 400,
+        body: { ok: false, error: 'invalid_request_code', message: 'Paystack request code must start with PRQ_.' },
+      };
+    }
+
+    const hostedUrlRaw = typeof body.hostedInvoiceUrl === 'string' ? body.hostedInvoiceUrl.trim() : '';
+    if (hostedUrlRaw && !isAllowedPaystackHostedUrl(hostedUrlRaw)) {
+      return {
+        status: 400,
+        body: {
+          ok: false,
+          error: 'invalid_hosted_url',
+          message: 'Hosted Paystack URL must be HTTPS on paystack.com or checkout.paystack.com.',
+        },
+      };
+    }
+
+    const dueDate =
+      typeof body.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate) ? body.dueDate : null;
+    const issueNow = body.issueImmediately === true;
+    const invoiceNumber = makeRef('DBD-INV');
+    const scoped = issueScopedInvoiceToken(invoiceNumber);
+
+    if (!client) client = await repo.createClient({
+      business_name: field('businessName', 140), contact_name: field('contactName', 140),
+      email: field('email', 254) || null, phone: field('phone', 40) || null, notes: '',
+    });
+    const nowIso = new Date().toISOString();
+    const { invoice, items } = await repo.createInvoice(
+      {
+        invoice_number: invoiceNumber,
+        project_id: projectId,
+        client_id: client.id,
+        quote_ref: quoteRef,
+        payment_stage: paymentStage,
+        stage_label: stageLabel,
+        currency: 'NGN',
+        amount_due_kobo: computedTotal,
+        amount_paid_kobo: 0,
+        balance_kobo: computedTotal,
+        status: issueNow ? 'issued' : 'draft',
+        owner_approved: true,
+        frozen_at: issueNow ? nowIso : null,
+        issued_at: issueNow ? nowIso : null,
+        due_date: dueDate,
+        paystack_request_code: requestCodeRaw || null,
+        hosted_invoice_url:
+          hostedUrlRaw || (requestCodeRaw ? `https://paystack.com/pay/${encodeURIComponent(requestCodeRaw)}` : null),
+        access_token_hash: scoped.tokenHash,
+        mode: 'test',
+        note: typeof body.note === 'string' ? body.note.trim().slice(0, 600) : '',
+      },
+      parsedItems,
+    );
+
+    await repo.recordActivity({
+      actor_email: owner.email,
+      action: issueNow ? 'invoice.issued' : 'invoice.drafted',
+      entity_type: 'invoice',
+      entity_id: invoice.invoice_number,
+      summary: `${issueNow ? 'Issued' : 'Drafted'} ${invoice.invoice_number} (₦${(invoice.amount_due_kobo / 100).toLocaleString('en-NG')})`,
+    });
+
+    return {
+      status: 201,
+      body: {
+        ok: true,
+        invoice: { ...invoice, items },
+        customerAccessToken: scoped.token,
+      },
+    };
+  }
+
+  if (route === 'invoices' && method === 'PATCH') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const id = typeof body.id === 'string' ? body.id.trim() : '';
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    const existing = id ? await repo.getInvoiceById(id) : null;
+    if (!existing) return { status: 404, body: { ok: false, error: 'not_found', message: 'Invoice not found.' } };
+
+    if (action === 'issue') {
+      if (existing.status !== 'draft') {
+        return { status: 409, body: { ok: false, error: 'invalid_state', message: 'Only draft invoices can be issued.' } };
+      }
+      const nowIso = new Date().toISOString();
+      const updated = await repo.updateInvoice(id, {
+        status: 'issued',
+        issued_at: existing.issued_at || nowIso,
+        frozen_at: existing.frozen_at || nowIso,
+      });
+      await repo.recordActivity({
+        actor_email: owner.email,
+        action: 'invoice.issued',
+        entity_type: 'invoice',
+        entity_id: existing.invoice_number,
+        summary: `Issued and froze invoice ${existing.invoice_number}`,
+      });
+      return { status: 200, body: { ok: true, invoice: updated } };
+    }
+
+    if (action === 'void') {
+      if (existing.status === 'paid') {
+        return { status: 409, body: { ok: false, error: 'cannot_void_paid', message: 'Paid invoices cannot be voided; record a refund explicitly instead.' } };
+      }
+      const updated = await repo.updateInvoice(id, { status: 'void', balance_kobo: 0 });
+      await repo.recordActivity({
+        actor_email: owner.email,
+        action: 'invoice.voided',
+        entity_type: 'invoice',
+        entity_id: existing.invoice_number,
+        summary: `Voided invoice ${existing.invoice_number}`,
+      });
+      return { status: 200, body: { ok: true, invoice: updated } };
+    }
+
+    if (action === 'reissue') {
+      if (existing.status === 'paid') {
+        return { status: 409, body: { ok: false, error: 'cannot_reissue_paid', message: 'Paid invoices cannot be reissued.' } };
+      }
+      await repo.updateInvoice(id, { status: 'void', balance_kobo: 0 });
+      const oldItems = await repo.listInvoiceItems(id);
+      const newNum = makeRef('DBD-INV');
+      const scoped = issueScopedInvoiceToken(newNum);
+      const nowIso = new Date().toISOString();
+      const { invoice, items } = await repo.createInvoice(
+        {
+          invoice_number: newNum,
+          project_id: existing.project_id,
+          client_id: existing.client_id,
+          quote_ref: existing.quote_ref,
+          payment_stage: existing.payment_stage,
+          stage_label: existing.stage_label,
+          currency: 'NGN',
+          amount_due_kobo: existing.amount_due_kobo,
+          amount_paid_kobo: 0,
+          balance_kobo: existing.amount_due_kobo,
+          status: 'issued',
+          owner_approved: true,
+          frozen_at: nowIso,
+          issued_at: nowIso,
+          due_date: existing.due_date,
+          paystack_request_code: null,
+          hosted_invoice_url: null,
+          access_token_hash: scoped.tokenHash,
+          mode: 'test',
+          note: `Reissued from voided invoice ${existing.invoice_number}. ${existing.note}`.trim(),
+        },
+        oldItems.map((it, idx) => ({
+          sort_order: idx,
+          name: it.name,
+          description: it.description,
+          quantity: it.quantity,
+          unit_amount_kobo: it.unit_amount_kobo,
+          line_total_kobo: it.line_total_kobo,
+        })),
+      );
+
+      await repo.recordActivity({
+        actor_email: owner.email,
+        action: 'invoice.reissued',
+        entity_type: 'invoice',
+        entity_id: invoice.invoice_number,
+        summary: `Voided ${existing.invoice_number} and reissued ${invoice.invoice_number}`,
+      });
+      return { status: 201, body: { ok: true, invoice: { ...invoice, items }, customerAccessToken: scoped.token } };
+    }
+
+    if (action === 'attach_paystack') {
+      if (existing.status === 'paid' || existing.status === 'void') {
+        return { status: 409, body: { ok: false, error: 'invoice_locked', message: 'Cannot modify Paystack link on paid or void invoice.' } };
+      }
+      const reqCode = typeof body.paystackRequestCode === 'string' ? body.paystackRequestCode.trim() : '';
+      const hostedUrl = typeof body.hostedInvoiceUrl === 'string' ? body.hostedInvoiceUrl.trim() : '';
+      if (!PRQ_RE.test(reqCode)) {
+        return { status: 400, body: { ok: false, error: 'invalid_request_code', message: 'Valid PRQ_... code required.' } };
+      }
+      const resolvedUrl = hostedUrl;
+      if (!isAllowedPaystackHostedUrl(resolvedUrl)) {
+        return { status: 400, body: { ok: false, error: 'invalid_hosted_url', message: 'Paystack URL must use HTTPS on paystack.com.' } };
+      }
+      const updated = await repo.updateInvoice(id, {
+        paystack_request_code: reqCode,
+        hosted_invoice_url: resolvedUrl,
+      });
+      await repo.recordActivity({
+        actor_email: owner.email,
+        action: 'invoice.paystack_linked',
+        entity_type: 'invoice',
+        entity_id: existing.invoice_number,
+        summary: `Linked Paystack Test ${reqCode} to ${existing.invoice_number}`,
+      });
+      return { status: 200, body: { ok: true, invoice: updated } };
+    }
+
+    if (action === 'issue_token') {
+      const scoped = issueScopedInvoiceToken(existing.invoice_number);
+      await repo.updateInvoice(id, { access_token_hash: scoped.tokenHash });
+      return { status: 200, body: { ok: true, customerAccessToken: scoped.token } };
+    }
+
+    return { status: 400, body: { ok: false, error: 'invalid_action', message: 'Unsupported invoice action.' } };
+  }
+
+  // 5. PAYMENTS & IMMUTABLE RECEIPTS
+  if (route === 'payments' && method === 'GET') {
+    const [payments, invoices, clients, receipts] = await Promise.all([
+      repo.listPayments(),
+      repo.listInvoices(),
+      repo.listClients(),
+      repo.listReceipts(),
+    ]);
+    const invMap = new Map(invoices.map((i) => [i.id, i]));
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+    const receiptByPayment = new Map(receipts.map((r) => [r.payment_id, r]));
+
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        payments: payments.map((p) => {
+          const inv = invMap.get(p.invoice_id);
+          return {
+            ...p,
+            invoiceNumber: inv?.invoice_number || '',
+            clientName: inv ? clientMap.get(inv.client_id)?.business_name || '' : '',
+            receipt: receiptByPayment.get(p.id) || null,
+          };
+        }),
+        receipts,
+      },
+    };
+  }
+
+  if (route === 'payments/refund' && method === 'POST') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const paymentId = typeof body.paymentId === 'string' ? body.paymentId.trim() : '';
+    const payment = paymentId ? await repo.getPaymentById(paymentId) : null;
+    if (!payment) return { status: 404, body: { ok: false, error: 'not_found', message: 'Payment not found.' } };
+
+    const refundKobo = Math.trunc(Number(body.refundKobo));
+    if (!Number.isFinite(refundKobo) || refundKobo <= 0 || payment.refunded_kobo + refundKobo > payment.amount_kobo) {
+      return {
+        status: 400,
+        body: { ok: false, error: 'invalid_refund_kobo', message: 'Refund amount must be positive and cannot exceed remaining verified payment.' },
+      };
+    }
+
+    const nextRefunded = payment.refunded_kobo + refundKobo;
+    const fullyRefunded = nextRefunded === payment.amount_kobo;
+    const updatedPayment = await repo.updatePayment(payment.id, {
+      refunded_kobo: nextRefunded,
+      status: fullyRefunded ? 'refunded' : payment.status,
+    });
+
+    const inv = await repo.getInvoiceById(payment.invoice_id);
+    if (inv) {
+      const nextPaid = Math.max(0, inv.amount_paid_kobo - refundKobo);
+      await repo.updateInvoice(inv.id, {
+        amount_paid_kobo: nextPaid,
+        balance_kobo: inv.amount_due_kobo - nextPaid,
+        status: fullyRefunded ? ('refunded' as DbInvoiceStatus) : inv.status,
+      });
+    }
+
+    await repo.recordActivity({
+      actor_email: owner.email,
+      action: 'payment.refund_recorded',
+      entity_type: 'payment',
+      entity_id: payment.provider_reference,
+      summary: `Recorded test refund ₦${(refundKobo / 100).toLocaleString('en-NG')} on ${payment.provider_reference}`,
+    });
+
+    return { status: 200, body: { ok: true, payment: updatedPayment } };
+  }
+
+  // 6. ACTIVITY & SETTINGS
+  if (route === 'activity' && method === 'GET') {
+    const activity = await repo.listActivity(100);
+    return { status: 200, body: { ok: true, activity } };
+  }
+
+  if (route === 'settings' && method === 'GET') {
+    const supa = getSupabaseEnvConfig();
+    const paystack = getPaystackKeyState();
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        workspaceName: 'DBD Studio — Owner Workspace',
+        timezone: 'Africa/Lagos',
+        currency: 'NGN',
+        ownerEmail: owner.email,
+        allowlistHints: supa.allowlistEmails.map(maskEmailAddress),
+        integrations: {
+          supabaseConfigured: supa.configured,
+          ownerAuthConfigured: supa.authConfigured,
+          paystackMode: paystack.mode,
+          paystackTestConfigured: paystack.configured,
+          paystackLiveEnabled: paystack.liveEnabled,
+          geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+        },
+      },
+    };
+  }
+
+  // 7. OWNER CSV EXPORT WITH FORMULA-INJECTION PROTECTION
+  if (route === 'export' && method === 'GET') {
+    const entity = (query.entity || 'inquiries').trim().toLowerCase();
+    let lines: string[] = [];
+
+    if (entity === 'inquiries') {
+      const rows = await repo.listInquiries();
+      lines.push(['reference', 'status', 'source', 'business_name', 'contact_name', 'contact_info', 'plan_id', 'created_at'].join(','));
+      for (const r of rows) {
+        lines.push([r.reference, r.status, r.source, r.business_name, r.contact_name, r.contact_info, r.plan_id, r.created_at].map(sanitizeCsvCell).join(','));
+      }
+    } else if (entity === 'invoices') {
+      const [rows, clients] = await Promise.all([repo.listInvoices(), repo.listClients()]);
+      const cmap = new Map(clients.map((c) => [c.id, c.business_name]));
+      lines.push(['invoice_number', 'client', 'quote_ref', 'stage', 'status', 'amount_due_kobo', 'amount_paid_kobo', 'balance_kobo', 'mode', 'issued_at'].join(','));
+      for (const r of rows) {
+        lines.push([r.invoice_number, cmap.get(r.client_id) || '', r.quote_ref, r.payment_stage, r.status, r.amount_due_kobo, r.amount_paid_kobo, r.balance_kobo, r.mode, r.issued_at || ''].map(sanitizeCsvCell).join(','));
+      }
+    } else if (entity === 'payments') {
+      const [rows, invs] = await Promise.all([repo.listPayments(), repo.listInvoices()]);
+      const imap = new Map(invs.map((i) => [i.id, i.invoice_number]));
+      lines.push(['provider_reference', 'invoice_number', 'status', 'amount_kobo', 'refunded_kobo', 'currency', 'mode', 'verified_at'].join(','));
+      for (const r of rows) {
+        lines.push([r.provider_reference, imap.get(r.invoice_id) || '', r.status, r.amount_kobo, r.refunded_kobo, r.currency, r.mode, r.verified_at || ''].map(sanitizeCsvCell).join(','));
+      }
+    } else {
+      return { status: 400, body: { ok: false, error: 'invalid_export_entity', message: 'Export entity must be inquiries, invoices, or payments.' } };
+    }
+
+    await repo.recordActivity({
+      actor_email: owner.email,
+      action: 'export.csv',
+      entity_type: entity,
+      entity_id: entity,
+      summary: `Exported ${entity} CSV snapshot`,
+    });
+
+    return {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="dbd-${entity}-${new Date().toISOString().slice(0, 10)}.csv"`,
+        'Cache-Control': 'no-store',
+      },
+      body: null,
+      rawText: lines.join('\r\n'),
+    };
+  }
+
+  return { status: 404, body: { ok: false, error: 'not_found', message: 'Admin API route not found.' } };
+}
