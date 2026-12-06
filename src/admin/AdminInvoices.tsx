@@ -126,9 +126,26 @@ export function AdminInvoices({
       if (!tok) throw Error('Unable to prepare invoice link.');
       const url = window.location.origin + '/#' + new URLSearchParams({invoice:inv.invoice_number,token:tok});
       const client = inv.client || clients.find(c=>c.id===inv.client_id);
-      const message = `Hello ${client?.contact_name || client?.business_name || 'there'}, here is your Dara Digital Build invoice ${inv.invoice_number} for ${formatNgnFromKobo(inv.amount_due_kobo)}. View your itemised invoice here: ${url}\nThis is a test invoice; no real payment is due. Thank you, DBD.`;
+      const message = [
+        `Hello ${client?.contact_name || client?.business_name || 'there'},`,
+        '',
+        'Thank you for choosing Dara Digital Build. Your website development invoice is ready.',
+        '',
+        `Invoice: ${inv.invoice_number}`,
+        `Amount: ${formatNgnFromKobo(inv.amount_due_kobo)}`,
+        `Due: ${inv.due_date ? formatLagosDate(inv.due_date) : 'Upon receipt'}`,
+        '',
+        'View or download your invoice:',
+        url,
+        '',
+        'This is a test invoice; no real payment is due.',
+        '',
+        'Kind regards,',
+        'Dara Digital Build',
+      ].join('\n');
       let phone = (client?.phone || '').replace(/[^0-9]/g,'');
       if (phone.startsWith('0') && phone.length===11) phone='234'+phone.slice(1);
+      setCopiedNotice('');
       setShare({url,message,email:client?.email||'',phone,number:inv.invoice_number});
     } catch(err) {setCopiedNotice(err instanceof Error ? err.message : 'Unable to prepare invoice link.');}
   }
@@ -390,12 +407,21 @@ export function AdminInvoices({
       {share && <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Share invoice"><div className="dbd-admin-modal">
         <div className="dbd-admin-panel-head"><h3>Share {share.number}</h3><button className="dbd-admin-close" onClick={()=>setShare(null)}>Close</button></div>
         <p>Choose where to open a draft message. Review the recipient and send it yourself.</p>
-        <div className="dbd-admin-detail-box"><p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{share.message}</p></div>
+        <label className="dbd-admin-share-message">Invoice message
+          <textarea aria-label="Invoice message" readOnly rows={10} value={share.message} onFocus={e=>e.currentTarget.select()}/>
+        </label>
         <div className="dbd-admin-btn-row">
           <a className="btn btn-blue" target="_blank" rel="noopener noreferrer" href={`https://wa.me/${share.phone}?text=${encodeURIComponent(share.message)}`}><MessageCircle size={16}/> WhatsApp</a>
-          <a className="btn btn-outline-dark" target="_blank" rel="noopener noreferrer" href={`https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(share.email)}&su=${encodeURIComponent('DBD Invoice '+share.number)}&body=${encodeURIComponent(share.message)}`}><Mail size={16}/> Gmail</a>
-          <button className="btn btn-outline-dark" onClick={async()=>{try{await navigator.clipboard.writeText(share.url);setCopiedNotice('Invoice link copied.');}catch{setCopiedNotice('Copy the link from the message above.');}}}><Copy size={16}/> Copy link</button>
-        </div>{copiedNotice&&<p role="status">{copiedNotice}</p>}
+          <a className="btn btn-outline-dark" target="_blank" rel="noopener noreferrer"
+            href={`https://mail.google.com/mail/?view=cm&fs=1&tf=1&to=${encodeURIComponent(share.email)}&su=${encodeURIComponent('DBD Invoice '+share.number)}&body=${encodeURIComponent(share.message)}`}
+            onClick={()=>{void navigator.clipboard?.writeText(share.message).then(()=>setCopiedNotice('Full message copied. If Gmail opens with an empty body, paste it before sending.')).catch(()=>setCopiedNotice('Select and copy the full message above if Gmail does not fill it in.'));}}>
+            <Mail size={16}/> Open Gmail &amp; copy message
+          </a>
+          <button type="button" className="btn btn-outline-dark" onClick={async()=>{try{await navigator.clipboard.writeText(share.message);setCopiedNotice('Full invoice message copied. Paste it into the email body.');}catch{setCopiedNotice('Select and copy the full message above.');}}}><Copy size={16}/> Copy full message</button>
+          <button type="button" className="btn btn-outline-dark" onClick={async()=>{try{await navigator.clipboard.writeText(share.url);setCopiedNotice('Invoice link copied.');}catch{setCopiedNotice('Copy the link from the message above.');}}}><Copy size={16}/> Copy link</button>
+        </div>
+        <p className="dbd-admin-empty">If Gmail opens an empty draft, paste the copied message into its body. To attach a PDF, save the invoice from its preview and attach the saved file in Gmail. Nothing is sent automatically.</p>
+        {copiedNotice&&<p role="status">{copiedNotice}</p>}
       </div></div>}
       {attachTarget && (
         <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Attach Paystack link">
