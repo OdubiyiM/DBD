@@ -750,13 +750,18 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
 
     const clientId = typeof body.clientId === 'string' ? body.clientId.trim() : '';
     const projectId = typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
-    const client = clientId ? await repo.getClientById(clientId) : null;
-    if (!client) {
-      return { status: 400, body: { ok: false, error: 'invalid_client', message: 'Valid approved clientId is required.' } };
+    let client = clientId ? await repo.getClientById(clientId) : null;
+    const draftClient = body.newClient && typeof body.newClient === 'object' ? body.newClient as Record<string, unknown> : null;
+    const field = (key: string, max: number) => typeof draftClient?.[key] === 'string' ? String(draftClient[key]).trim().slice(0, max) : '';
+    if (!client && (clientId || !draftClient || !field('businessName', 140) || !field('contactName', 140) || (!field('email', 254) && !field('phone', 40)))) {
+      return { status: 400, body: { ok: false, error: 'invalid_client', message: 'Select a client or enter their name, business and email or phone.' } };
+    }
+    if (!client && field('email', 254) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(field('email', 254))) {
+      return { status: 400, body: { ok: false, error: 'invalid_email', message: 'Enter a valid email address.' } };
     }
 
     const project = projectId ? await repo.getProjectById(projectId) : null;
-    if (projectId && !project) {
+    if (projectId && (!project || !client || project.client_id !== client.id)) {
       return { status: 400, body: { ok: false, error: 'invalid_project', message: 'Linked project not found.' } };
     }
 
@@ -844,6 +849,10 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
     const invoiceNumber = makeRef('DBD-INV');
     const scoped = issueScopedInvoiceToken(invoiceNumber);
 
+    if (!client) client = await repo.createClient({
+      business_name: field('businessName', 140), contact_name: field('contactName', 140),
+      email: field('email', 254) || null, phone: field('phone', 40) || null, notes: '',
+    });
     const nowIso = new Date().toISOString();
     const { invoice, items } = await repo.createInvoice(
       {
@@ -993,7 +1002,7 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
       if (!PRQ_RE.test(reqCode)) {
         return { status: 400, body: { ok: false, error: 'invalid_request_code', message: 'Valid PRQ_... code required.' } };
       }
-      const resolvedUrl = hostedUrl || `https://paystack.com/pay/${encodeURIComponent(reqCode)}`;
+      const resolvedUrl = hostedUrl;
       if (!isAllowedPaystackHostedUrl(resolvedUrl)) {
         return { status: 400, body: { ok: false, error: 'invalid_hosted_url', message: 'Paystack URL must use HTTPS on paystack.com.' } };
       }

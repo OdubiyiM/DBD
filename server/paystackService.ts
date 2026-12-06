@@ -292,7 +292,7 @@ export function isAllowedPaystackHostedUrl(rawUrl: string): boolean {
 
 export function issueScopedInvoiceToken(invoiceNumber: string): { token: string; tokenHash: string } {
   const cleanNum = invoiceNumber.trim().toUpperCase();
-  const nonce = crypto.randomBytes(16).toString('hex');
+  const nonce = crypto.createHmac('sha256', getInvoiceTokenSecret()).update('DBD-share:' + cleanNum).digest('hex').slice(0, 32);
   const sig = crypto
     .createHmac('sha256', getInvoiceTokenSecret())
     .update(`${cleanNum}.${nonce}`)
@@ -652,7 +652,7 @@ export async function handlePaystackInvoiceLookup(
       };
     }
     const dbInv = await dbRepo.getInvoiceByLookup(verifiedNum);
-    if (!dbInv || !verifyScopedInvoiceToken(scopedToken, dbInv.access_token_hash)) {
+    if (!dbInv || !dbInv.access_token_hash || (input && input.toUpperCase() !== verifiedNum) || !dbInv.owner_approved || dbInv.status === 'draft' || !verifyScopedInvoiceToken(scopedToken, dbInv.access_token_hash)) {
       return {
         status: 404,
         body: { ...statusMeta, error: 'invoice_not_found', message: 'Approved invoice not found.' },
@@ -696,6 +696,7 @@ export async function handlePaystackInvoiceLookup(
     return { status: 200, body: { ...statusMeta, invoice: mapped } };
   }
 
+  if (dbRepo && PRQ_CODE_RE.test(input) && await dbRepo.getInvoiceByLookup(input)) return {status:403, body:{...statusMeta, message:'Open the private invoice link.'}};
   const upper = input.toUpperCase();
   if (/^DBD-INV-[A-Z0-9-]{1,32}$/.test(upper) && !DEMO_INVOICE_RE.test(upper)) {
     return {
@@ -919,6 +920,15 @@ export async function handlePaystackVerify(
     };
   }
 
+  const token = rawInput && typeof rawInput === 'object' && typeof (rawInput as Record<string, unknown>).token === 'string' ? String((rawInput as Record<string, unknown>).token) : '';
+  const scopedInvoice = dbRepo && requestCode ? await dbRepo.getInvoiceByLookup(requestCode) : null;
+  if (token || scopedInvoice) {
+    if (!scopedInvoice || !scopedInvoice.access_token_hash || !scopedInvoice.owner_approved || ['draft','void'].includes(scopedInvoice.status) || scopedInvoice.mode !== 'test' ||
+      scopedInvoice.invoice_number !== invoiceNumber || verifyScopedInvoiceToken(token, scopedInvoice.access_token_hash) !== invoiceNumber || scopedInvoice.paystack_request_code !== requestCode || reference) {
+      return {status:403,body:{...statusMeta,verified:false,receiptReady:false,message:'Open a valid private invoice link.'}};
+    }
+  }
+
   // Never mark demo-only unpaid invoices paid without an actual Paystack Payment Request verification
   if (invoiceNumber && DEMO_INVOICE_RE.test(invoiceNumber) && !requestCode && !reference) {
     const demo = SANDBOX_DEMO_INVOICES[invoiceNumber];
@@ -946,7 +956,7 @@ export async function handlePaystackVerify(
   }
 
   const earlyKey = requestCode || invoiceNumber;
-  if (earlyKey && settledReceiptByInvoice.has(earlyKey) && liveTestInvoicesByKey.has(earlyKey)) {
+  if (!scopedInvoice && earlyKey && settledReceiptByInvoice.has(earlyKey) && liveTestInvoicesByKey.has(earlyKey)) {
     const settled = settledReceiptByInvoice.get(earlyKey)!;
     const inv = liveTestInvoicesByKey.get(earlyKey)!;
     inv.status = 'paid';
@@ -1201,8 +1211,11 @@ export async function handlePaystackVerify(
       }
     }
 
+    if (scopedInvoice && (!prData || prData.domain !== 'test' || invoice.requestCode !== scopedInvoice.paystack_request_code || invoice.amountDueKobo !== scopedInvoice.amount_due_kobo)) {
+      return {status:409,body:{...statusMeta,verified:false,receiptReady:false,message:'Payment does not match the issued invoice.'}};
+    }
     const settlementKey = invoice.requestCode || invoice.invoiceNumber;
-    const priorSettlement = settledReceiptByInvoice.get(settlementKey);
+    const priorSettlement = scopedInvoice ? null : settledReceiptByInvoice.get(settlementKey);
     if (priorSettlement) {
       invoice.status = 'paid';
       invoice.amountPaidKobo = invoice.amountDueKobo;
@@ -1233,8 +1246,6 @@ export async function handlePaystackVerify(
       const receiptNumber = generateReceiptNumber(invoice.invoiceNumber, txRef);
       const verifiedAt = txData?.paid_at || prData?.paid_at || new Date().toISOString();
 
-      settledReceiptByInvoice.set(settlementKey, { receiptNumber, transactionRef: txRef, verifiedAt });
-      settledReceiptByInvoice.set(invoice.invoiceNumber, { receiptNumber, transactionRef: txRef, verifiedAt });
 
       invoice.status = 'paid';
       invoice.amountPaidKobo = invoice.amountDueKobo;
@@ -1250,7 +1261,7 @@ export async function handlePaystackVerify(
       if (invoice.requestCode) liveTestInvoicesByKey.set(invoice.requestCode, invoice);
 
       if (dbRepo) {
-        const dbInv =
+        const dbInv = scopedInvoice ||
           (invoice.requestCode ? await dbRepo.getInvoiceByLookup(invoice.requestCode) : null) ||
           (await dbRepo.getInvoiceByLookup(invoice.invoiceNumber));
         if (dbInv) {
