@@ -8,7 +8,7 @@ import {
   PROCESS_STEPS,
   SERVICES_DATA,
   SITE_COPY,
-} from '../src/dbdFacts';
+} from '../src/dbdFacts.js';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
 const ALLOWED_FREE_MODELS = new Set(['gemini-4-hydrogen', 'gemini-3.1-flash-lite']);

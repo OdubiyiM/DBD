@@ -1,15 +1,15 @@
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { handleChatRequest } from './server/chatService';
+import { handleChatRequest } from './server/chatService.js';
 import {
   getPaystackKeyState,
   handlePaystackInvoiceLookup,
   handlePaystackVerify,
   handlePaystackWebhook,
-} from './server/paystackService';
-import { handleAdminRequest, handlePublicInquiryCreate } from './server/adminService';
-import { extractClientIp } from './server/httpHelpers';
+} from './server/paystackService.js';
+import { handleAdminRequest, handlePublicInquiryCreate } from './server/adminService.js';
+import { extractClientIp } from './server/httpHelpers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;

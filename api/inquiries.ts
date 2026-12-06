@@ -1,10 +1,10 @@
-import { handlePublicInquiryCreate } from '../server/adminService';
+import { handlePublicInquiryCreate } from '../server/adminService.js';
 import {
   extractClientIp,
   readJsonBody,
   sendJson,
   type ServerlessRequest,
-} from '../server/httpHelpers';
+} from '../server/httpHelpers.js';
 
 export default async function handler(req: ServerlessRequest, res: import('node:http').ServerResponse) {
   if (req.method !== 'POST') {

@@ -1,4 +1,4 @@
-import { getSupabaseEnvConfig, type SupabaseEnvConfig } from './supabaseAdapter';
+import { getSupabaseEnvConfig, type SupabaseEnvConfig } from './supabaseAdapter.js';
 
 export interface VerifiedOwnerSession {
   userId: string;

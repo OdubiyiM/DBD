@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { handleChatRequest } from '../server/chatService';
+import { handleChatRequest } from '../server/chatService.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
 

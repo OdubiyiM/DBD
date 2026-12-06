@@ -1,5 +1,5 @@
-import { handlePaystackInvoiceLookup } from '../../server/paystackService';
-import { extractClientIp, sendJson, type ServerlessRequest } from '../../server/httpHelpers';
+import { handlePaystackInvoiceLookup } from '../../server/paystackService.js';
+import { extractClientIp, sendJson, type ServerlessRequest } from '../../server/httpHelpers.js';
 
 export default async function handler(req: ServerlessRequest, res: import('node:http').ServerResponse) {
   if (req.method !== 'GET') {

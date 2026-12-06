@@ -8,9 +8,9 @@ import {
   type InquirySource,
   type InquiryStatus,
   type ProjectStage,
-} from './supabaseAdapter';
-import { authenticateOwnerPassword, verifyOwnerRequest, type OwnerVerifier } from './adminAuth';
-import { getPaystackKeyState, issueScopedInvoiceToken, isAllowedPaystackHostedUrl } from './paystackService';
+} from './supabaseAdapter.js';
+import { authenticateOwnerPassword, verifyOwnerRequest, type OwnerVerifier } from './adminAuth.js';
+import { getPaystackKeyState, issueScopedInvoiceToken, isAllowedPaystackHostedUrl } from './paystackService.js';
 
 export interface AdminServiceResult {
   status: number;

@@ -1,9 +1,9 @@
-import { handleAdminRequest } from '../server/adminService';
+import { handleAdminRequest } from '../server/adminService.js';
 import {
   readJsonBody,
   sendJson,
   type ServerlessRequest,
-} from '../server/httpHelpers';
+} from '../server/httpHelpers.js';
 
 export default async function handler(req: ServerlessRequest, res: import('node:http').ServerResponse) {
   const url = new URL(req.url || '/', 'http://localhost');

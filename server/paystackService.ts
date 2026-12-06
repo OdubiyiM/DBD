@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { createSupabaseRepository, getSupabaseEnvConfig, type DbdRepository } from './supabaseAdapter';
+import { createSupabaseRepository, getSupabaseEnvConfig, type DbdRepository } from './supabaseAdapter.js';
 
 export type InvoiceStatus =
   | 'pending'

@@ -1,5 +1,5 @@
-import { handlePaystackWebhook } from '../../server/paystackService';
-import { readRawBody, sendJson, type ServerlessRequest } from '../../server/httpHelpers';
+import { handlePaystackWebhook } from '../../server/paystackService.js';
+import { readRawBody, sendJson, type ServerlessRequest } from '../../server/httpHelpers.js';
 
 export const config = {
   api: {
