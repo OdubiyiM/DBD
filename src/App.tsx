@@ -90,6 +90,8 @@ export default function App() {
     open: boolean;
     callbackRef?: string;
     callbackRequestCode?: string;
+    invoiceNumber?: string;
+    invoiceToken?: string;
   }>({ open: false });
   const [toast, setToast] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
@@ -123,15 +125,12 @@ export default function App() {
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const ref = (params.get("reference") || params.get("trxref") || "").trim();
-    const requestCode = (params.get("request_code") || params.get("prq") || "").trim();
-    if (params.get("checkout") === "paystack" || requestCode.startsWith("PRQ_")) {
-      setCheckoutState({
-        open: true,
-        callbackRef: ref || undefined,
-        callbackRequestCode: requestCode || undefined,
-      });
-      window.history.replaceState(null, "", "#checkout");
+    const privateParams = new URLSearchParams(window.location.hash.slice(1));
+    const invoiceNumber = privateParams.get("invoice") || params.get("invoice") || "";
+    const invoiceToken = privateParams.get("token") || params.get("token") || "";
+    if (invoiceNumber && invoiceToken) {
+      setCheckoutState({ open: true, invoiceNumber, invoiceToken });
+      if (!privateParams.get("token")) window.history.replaceState(null, "", window.location.pathname + "#" + new URLSearchParams({invoice:invoiceNumber,token:invoiceToken}));
     }
   }, []);
 
@@ -793,25 +792,18 @@ export default function App() {
           <div id="checkout" className="wrap" style={{ marginTop: 28 }}>
             <div data-reveal className="checkout-entry-card">
               <div className="checkout-entry-copy">
-                <span className="checkout-test-pill">INVOICE-FIRST · PAYSTACK TEST MODE ONLY</span>
-                <h3>Pay an Approved Invoice</h3>
-                <p>
-                  Plans above are starting estimates — start with <strong>Place an Order</strong> for a quote. Once
-                  DBD approves your scope, customer details, line items, due date, and payment stage (separate
-                  deposit and balance invoices when applicable), you receive a Paystack hosted invoice/payment
-                  link. Inspect demo invoices (<code>DBD-INV-TEST-001</code>, <code>DBD-INV-TEST-002</code>,{" "}
-                  <code>DBD-INV-TEST-003</code>) or verify a Paystack test <code>PRQ_...</code> invoice below. Real
-                  charges remain disabled until merchant verification, final terms, and durable storage are enabled.
-                </p>
+                <span className="checkout-test-pill">BILLING &amp; SUPPORT</span>
+                <h3>Already working with DBD?</h3>
+                <p>Once we agree your website project and price, you'll receive a personalised invoice and private payment link. We'll guide you through the payment process and provide a receipt after confirmation.</p>
               </div>
               <div className="checkout-entry-actions">
                 <button
                   type="button"
                   className="btn btn-blue"
                   style={{ borderRadius: 99 }}
-                  onClick={() => setCheckoutState({ open: true })}
+                  onClick={() => openOrder(PLANS[0])}
                 >
-                  <CreditCard size={18} aria-hidden="true" /> Open Invoice Checkout (Test Mode)
+                  <CreditCard size={18} aria-hidden="true" /> Request a Project Quote
                 </button>
                 <ContactLink
                   className="btn btn-outline-w"
@@ -896,9 +888,9 @@ export default function App() {
           </div>
         </div>
         <div className="wrap footer-privacy" id="privacy">
-          <strong>Privacy, invoices &amp; test-mode payment terms</strong>
+          <strong>Privacy &amp; billing</strong>
           <p>
-            Order inquiry drafts are prepared on your device and are not stored on a DBD server or treated as a confirmed booking or invoice until agreed directly. Billing is strictly invoice-first: the owner approves customer details, line items, kobo amounts, due dates, and separate deposit or balance stages before an invoice is issued via Paystack Dashboard (Test Mode). No assumed deposit split or refund policy applies automatically, card details are never collected or stored by DBD, real charges remain disabled, and printable test receipts are generated only after server-side Paystack verification (never from callback links alone). Sending an inquiry via WhatsApp or email uses that provider to share your message with DBD. When Ask Dara uses live AI, your chat message (excluding order form data and payment details) is processed through our server AI endpoint without persisting transcripts.
+            We use the details you submit to respond to your enquiry, prepare your quote and manage your project. Invoices reflect the agreed work and payment terms. Card payments are handled by our payment provider; DBD does not collect card details. Online payments are currently being tested and are not yet available for real transactions. Contact us to discuss payment options.
           </p>
         </div>
         <div className="wrap footer-bottom">© {new Date().getFullYear()} Dara Digital Build. All rights reserved.</div>
@@ -944,6 +936,8 @@ export default function App() {
         <PaystackCheckoutDialog
           initialCallbackRef={checkoutState.callbackRef}
           initialRequestCode={checkoutState.callbackRequestCode}
+          invoiceNumber={checkoutState.invoiceNumber}
+          invoiceToken={checkoutState.invoiceToken}
           onRequestQuoteFirst={() => openOrder(PLANS[0])}
           onClose={() => setCheckoutState({ open: false })}
         />

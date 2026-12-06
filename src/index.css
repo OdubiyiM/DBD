@@ -1544,3 +1544,11 @@ h1,h2,h3{line-height:1.18}
   .dbd-admin-modal{box-shadow:none;max-height:none;padding:0;width:100%}
 }
 
+
+/* Compact owner invoice workflow */
+.dbd-admin-modal.is-wide{width:min(760px,100%);max-height:calc(100dvh - 32px);align-content:start}
+.dbd-admin-modal .dbd-admin-form-grid{min-height:0}
+.dbd-invoice-sticky-actions{position:sticky;bottom:-22px;background:#fff;border-top:1px solid #e2e8f0;padding:12px 0;z-index:2;display:flex;justify-content:flex-end}
+.dbd-admin-item-labels{font-size:12px;font-weight:700;color:#64748b}
+.dbd-admin-table-actions{flex-wrap:wrap}
+@media(max-width:639px){.dbd-admin-modal-backdrop{padding:8px;place-items:start center}.dbd-admin-modal{padding:16px;max-height:calc(100dvh - 16px)}.dbd-invoice-sticky-actions{bottom:-16px}.dbd-invoice-sticky-actions .btn{width:100%}.dbd-admin-item-row{grid-template-columns:minmax(0,1fr) 55px 95px auto}}
