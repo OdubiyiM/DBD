@@ -14,12 +14,16 @@ export function AdminPayments({
   payments,
   receipts,
   reconciliation,
+  isSandbox,
+  onDownloadReceiptPdf,
   onRecordRefund,
   onExportCsv,
 }: {
   payments: AdminPayment[];
   receipts: AdminReceipt[];
   reconciliation: OverviewPayload['reconciliation'] | null;
+  isSandbox?: boolean;
+  onDownloadReceiptPdf?: (invoiceId: string) => Promise<void>;
   onRecordRefund: (paymentId: string, refundKobo: number) => Promise<void>;
   onExportCsv: () => void;
 }) {
@@ -29,7 +33,7 @@ export function AdminPayments({
   const [refundError, setRefundError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  function downloadReceiptHtml(rec: AdminReceipt) {
+  function downloadSandboxReceiptHtml(rec: AdminReceipt) {
     const snap = rec.snapshot || {};
     const html = `
       <div class="watermark">TEST MODE RECEIPT — IMMUTABLE VERIFIED SNAPSHOT</div>
@@ -51,7 +55,7 @@ export function AdminPayments({
         <div><h4>Transaction Ref</h4><p><strong>${escapeDocHtml(snap.providerReference || '—')}</strong></p></div>
         <div><h4>Amount Paid</h4><p><strong>${escapeDocHtml(formatNgnFromKobo(Number(snap.amountDueKobo) || 0))}</strong></p></div>
       </div>
-      <div class="foot">Immutable receipt snapshot recorded after server-side Paystack Test Mode verification (no real charge).</div>`;
+      <div class="foot">Immutable receipt snapshot recorded after server-side Paystack verification.</div>`;
     downloadSafeHtmlDocument(`${rec.receipt_number}.html`, `${rec.receipt_number} — Dara Digital Build`, html);
   }
 
@@ -61,7 +65,7 @@ export function AdminPayments({
         <section className="dbd-admin-panel">
           <div className="dbd-admin-panel-head">
             <div>
-              <h2>Ledger reconciliation (Test Mode)</h2>
+              <h2>Ledger reconciliation</h2>
               <p>Cross-checks net verified payments against invoice balances and immutable receipt snapshots.</p>
             </div>
             <span className={`dbd-admin-pill ${reconciliation.ledgerBalanced ? 'is-ok' : 'is-warn'}`}>
@@ -101,7 +105,7 @@ export function AdminPayments({
         </div>
 
         {payments.length === 0 ? (
-          <p className="dbd-admin-empty">No verified test payments recorded yet.</p>
+          <p className="dbd-admin-empty">No verified payments recorded yet.</p>
         ) : (
           <div className="dbd-admin-table-wrap">
             <table className="dbd-admin-table">
@@ -124,7 +128,9 @@ export function AdminPayments({
                     <tr key={p.id}>
                       <td>
                         <strong>{p.provider_reference}</strong>
-                        <small>{p.request_code || p.provider}</small>
+                        <small>
+                          {p.mode.toUpperCase()} · {p.request_code || p.provider}
+                        </small>
                       </td>
                       <td>
                         <strong>{p.invoiceNumber || 'Invoice'}</strong>
@@ -139,9 +145,28 @@ export function AdminPayments({
                       <td>
                         <div className="dbd-admin-table-actions">
                           {rec && (
-                            <button type="button" className="dbd-admin-link-btn" onClick={() => setSelectedReceipt(rec)}>
-                              Receipt
-                            </button>
+                            <>
+                              <button type="button" className="dbd-admin-link-btn" onClick={() => setSelectedReceipt(rec)}>
+                                Receipt
+                              </button>
+                              {!isSandbox && onDownloadReceiptPdf && (
+                                <button
+                                  type="button"
+                                  className="dbd-admin-link-btn"
+                                  disabled={busy}
+                                  onClick={async () => {
+                                    setBusy(true);
+                                    try {
+                                      await onDownloadReceiptPdf(rec.invoice_id);
+                                    } finally {
+                                      setBusy(false);
+                                    }
+                                  }}
+                                >
+                                  <Download size={12} aria-hidden="true" /> PDF
+                                </button>
+                              )}
+                            </>
                           )}
                           {maxRefundKobo > 0 && p.status === 'succeeded' && (
                             <button
@@ -172,11 +197,33 @@ export function AdminPayments({
             <div className="dbd-admin-panel-head no-print">
               <h3>Immutable Branded Receipt — {selectedReceipt.receipt_number}</h3>
               <div className="dbd-admin-btn-row">
-                <button type="button" className="btn btn-outline-dark" onClick={() => downloadReceiptHtml(selectedReceipt)}>
-                  <Download size={15} /> Download (.html)
-                </button>
+                {!isSandbox && onDownloadReceiptPdf ? (
+                  <button
+                    type="button"
+                    className="btn btn-blue"
+                    disabled={busy}
+                    onClick={async () => {
+                      setBusy(true);
+                      try {
+                        await onDownloadReceiptPdf(selectedReceipt.invoice_id);
+                      } finally {
+                        setBusy(false);
+                      }
+                    }}
+                  >
+                    <Download size={15} /> Download Receipt PDF
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-outline-dark"
+                    onClick={() => downloadSandboxReceiptHtml(selectedReceipt)}
+                  >
+                    <Download size={15} /> Download (.html)
+                  </button>
+                )}
                 <button type="button" className="btn btn-outline-dark" onClick={() => window.print()}>
-                  <Printer size={15} /> Print / PDF
+                  <Printer size={15} /> Print
                 </button>
                 <button type="button" className="dbd-admin-close" onClick={() => setSelectedReceipt(null)}>
                   Close
@@ -184,14 +231,18 @@ export function AdminPayments({
               </div>
             </div>
             <div className="dbd-print-sheet">
-              <div className="dbd-print-watermark">TEST MODE RECEIPT — IMMUTABLE VERIFIED SNAPSHOT</div>
+              {selectedReceipt.mode !== 'live' && (
+                <div className="dbd-print-watermark">TEST MODE RECEIPT — IMMUTABLE VERIFIED SNAPSHOT</div>
+              )}
               <div className="dbd-print-header">
                 <div>
                   <div className="dbd-print-mark">&lt;D&gt; Dara Digital Build</div>
                   <p className="dbd-print-sub">Payment Receipt Snapshot</p>
                 </div>
                 <div className="dbd-print-title-block">
-                  <span className="dbd-doc-badge is-paid">PAID (TEST)</span>
+                  <span className="dbd-doc-badge is-paid">
+                    {selectedReceipt.mode === 'live' ? 'PAID' : 'PAID (TEST)'}
+                  </span>
                   <h3>{selectedReceipt.receipt_number}</h3>
                   <p className="dbd-print-meta-line">Issued: {formatLagosDate(selectedReceipt.issued_at, true)}</p>
                 </div>
@@ -220,10 +271,12 @@ export function AdminPayments({
       )}
 
       {refundTarget && (
-        <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Record explicit test refund">
+        <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Record explicit refund">
           <div className="dbd-admin-modal">
             <div className="dbd-admin-panel-head">
-              <h3>Record Test Refund — {refundTarget.provider_reference}</h3>
+              <h3>
+                Record {refundTarget.mode === 'live' ? 'Live' : 'Test'} Refund — {refundTarget.provider_reference}
+              </h3>
               <button type="button" className="dbd-admin-close" onClick={() => setRefundTarget(null)}>
                 Close
               </button>

@@ -1,14 +1,21 @@
 import { useState, type FormEvent } from 'react';
-import { Download, Plus, Search, ArrowRightLeft } from 'lucide-react';
+import { ArrowRightLeft, Download, FilePlus2, Mail, Plus, RefreshCw, Search } from 'lucide-react';
 import { formatLagosDate, formatNgnFromKobo, type AdminInquiry, type AdminProject } from './adminTypes';
 
 const STATUS_OPTS: AdminInquiry['status'][] = ['new', 'contacted', 'qualified', 'converted', 'closed'];
+
+function guessEmailFromContact(contactInfo: string): string {
+  const trimmed = (contactInfo || '').trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed) ? trimmed : '';
+}
 
 export function AdminInquiries({
   inquiries,
   onCreateManual,
   onUpdateStatus,
   onConvert,
+  onCreateInvoiceForConverted,
+  onRetryNotification,
   onExportCsv,
 }: {
   inquiries: AdminInquiry[];
@@ -30,7 +37,11 @@ export function AdminInquiries({
     scopeSummary: string;
     nextAction: string;
     dueDate: string;
+    clientEmail?: string;
+    openInvoiceBuilder?: boolean;
   }) => Promise<void>;
+  onCreateInvoiceForConverted?: (inquiry: AdminInquiry) => void;
+  onRetryNotification?: (inquiryId: string, confirmNotInInbox?: boolean) => Promise<void>;
   onExportCsv: () => void;
 }) {
   const [search, setSearch] = useState('');
@@ -39,11 +50,22 @@ export function AdminInquiries({
   const [notesDraft, setNotesDraft] = useState('');
   const [statusDraft, setStatusDraft] = useState<AdminInquiry['status']>('new');
   const [showAdd, setShowAdd] = useState(false);
+
+  // Approve & Convert / Invoice flow
   const [convertTarget, setConvertTarget] = useState<AdminInquiry | null>(null);
   const [quoteNaira, setQuoteNaira] = useState('150000');
+  const [convEmail, setConvEmail] = useState('');
+  const [convScope, setConvScope] = useState('');
   const [convStage, setConvStage] = useState<AdminProject['stage']>('agreed');
-  const [convNext, setConvNext] = useState('Confirm scope & prepare first milestone invoice');
+  const [convNext, setConvNext] = useState('Confirm scope & issue invoice');
   const [convDue, setConvDue] = useState('');
+  const [openInvoiceBuilder, setOpenInvoiceBuilder] = useState(true);
+
+  // Retry inquiry notification modal (for ambiguous deliveries)
+  const [retryTarget, setRetryTarget] = useState<AdminInquiry | null>(null);
+  const [confirmNotInInbox, setConfirmNotInInbox] = useState(false);
+  const [retryError, setRetryError] = useState('');
+
   const [busy, setBusy] = useState(false);
 
   const visible = inquiries.filter((inq) => {
@@ -61,6 +83,17 @@ export function AdminInquiries({
     setStatusDraft(inq.status);
   }
 
+  function openApproveModal(inq: AdminInquiry) {
+    setConvertTarget(inq);
+    setQuoteNaira(inq.plan_id === 'Pro' ? '250000' : inq.plan_id === 'Basic' ? '100000' : '150000');
+    setConvEmail(guessEmailFromContact(inq.contact_info));
+    setConvScope(inq.brief || '');
+    setConvDue(inq.target_date || '');
+    setConvStage('agreed');
+    setConvNext('Confirm scope & issue invoice');
+    setOpenInvoiceBuilder(true);
+  }
+
   async function submitManual(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const fd = new FormData(e.currentTarget);
@@ -71,7 +104,7 @@ export function AdminInquiries({
         contactName: String(fd.get('contactName') || ''),
         contactInfo: String(fd.get('contactInfo') || ''),
         planId: String(fd.get('planId') || 'Business'),
-        source: (String(fd.get('source') || 'owner_manual') as AdminInquiry['source']),
+        source: String(fd.get('source') || 'owner_manual') as AdminInquiry['source'],
         brief: String(fd.get('brief') || ''),
         ownerNotes: String(fd.get('ownerNotes') || ''),
       });
@@ -93,12 +126,31 @@ export function AdminInquiries({
         title: `${convertTarget.business_name} (${convertTarget.plan_id})`,
         approvedQuoteKobo: kobo,
         stage: convStage,
-        scopeSummary: convertTarget.brief,
+        scopeSummary: convScope.trim() || convertTarget.brief,
         nextAction: convNext,
         dueDate: convDue,
+        clientEmail: convEmail.trim() || undefined,
+        openInvoiceBuilder,
       });
       setConvertTarget(null);
       setSelected(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRetryClick(inq: AdminInquiry) {
+    if (!onRetryNotification) return;
+    const needsConfirm = Boolean(inq.notification?.ambiguousDelivery || inq.notification?.status === 'sending');
+    if (needsConfirm) {
+      setRetryTarget(inq);
+      setConfirmNotInInbox(false);
+      setRetryError('');
+      return;
+    }
+    setBusy(true);
+    try {
+      await onRetryNotification(inq.id, false);
     } finally {
       setBusy(false);
     }
@@ -110,7 +162,7 @@ export function AdminInquiries({
         <div className="dbd-admin-panel-head">
           <div>
             <h2>Inquiries</h2>
-            <p>Review inbound website leads, capture WhatsApp inquiries, and convert approved quotes to projects.</p>
+            <p>Review inbound website leads, approve agreed scope and pricing, and issue customer invoices.</p>
           </div>
           <div className="dbd-admin-btn-row">
             <button type="button" className="btn btn-outline-dark" onClick={onExportCsv}>
@@ -166,6 +218,11 @@ export function AdminInquiries({
                   <tr key={inq.id}>
                     <td>
                       <strong>{inq.reference}</strong>
+                      {inq.notification && (
+                        <small style={{ color: inq.notification.status === 'sent' ? '#047857' : '#B45309' }}>
+                          Alert: {inq.notification.status === 'sent' ? 'Sent' : inq.notification.ambiguousDelivery ? 'Check inbox' : inq.notification.status}
+                        </small>
+                      )}
                     </td>
                     <td>
                       <strong>{inq.business_name}</strong>
@@ -186,16 +243,34 @@ export function AdminInquiries({
                         <button type="button" className="dbd-admin-link-btn" onClick={() => openDetail(inq)}>
                           Inspect
                         </button>
-                        {inq.status !== 'converted' && (
+                        {inq.status !== 'converted' ? (
                           <button
                             type="button"
                             className="dbd-admin-link-btn"
-                            onClick={() => {
-                              setConvertTarget(inq);
-                              setQuoteNaira(inq.plan_id === 'Pro' ? '250000' : inq.plan_id === 'Basic' ? '100000' : '150000');
-                            }}
+                            onClick={() => openApproveModal(inq)}
                           >
-                            Convert
+                            <ArrowRightLeft size={12} aria-hidden="true" /> Approve &amp; invoice
+                          </button>
+                        ) : (
+                          inq.convertedProject &&
+                          onCreateInvoiceForConverted && (
+                            <button
+                              type="button"
+                              className="dbd-admin-link-btn"
+                              onClick={() => onCreateInvoiceForConverted(inq)}
+                            >
+                              <FilePlus2 size={12} aria-hidden="true" /> Invoice
+                            </button>
+                          )
+                        )}
+                        {onRetryNotification && inq.notification && inq.notification.status !== 'sent' && (
+                          <button
+                            type="button"
+                            className="dbd-admin-link-btn"
+                            disabled={busy}
+                            onClick={() => void handleRetryClick(inq)}
+                          >
+                            <RefreshCw size={12} aria-hidden="true" /> Retry alert
                           </button>
                         )}
                       </div>
@@ -233,6 +308,16 @@ export function AdminInquiries({
               {selected.desired_features.length > 0 && (
                 <p>
                   <strong>Features:</strong> {selected.desired_features.join(', ')}
+                </p>
+              )}
+              {selected.notification && (
+                <p>
+                  <strong>Owner email alert:</strong>{' '}
+                  {selected.notification.status === 'sent'
+                    ? `Sent (${formatLagosDate(selected.notification.sentAt, true)})`
+                    : selected.notification.ambiguousDelivery
+                      ? 'Pending verification (check owner inbox before retrying)'
+                      : `Pending / ${selected.notification.status}${selected.notification.lastError ? ` — ${selected.notification.lastError}` : ''}`}
                 </p>
               )}
             </div>
@@ -273,17 +358,29 @@ export function AdminInquiries({
               >
                 Save notes &amp; status
               </button>
-              {selected.status !== 'converted' && (
+              {selected.status !== 'converted' ? (
                 <button
                   type="button"
                   className="btn btn-outline-dark"
-                  onClick={() => {
-                    setConvertTarget(selected);
-                    setQuoteNaira(selected.plan_id === 'Pro' ? '250000' : selected.plan_id === 'Basic' ? '100000' : '150000');
-                  }}
+                  onClick={() => openApproveModal(selected)}
                 >
-                  <ArrowRightLeft size={15} aria-hidden="true" /> Convert to Client &amp; Project
+                  <ArrowRightLeft size={15} aria-hidden="true" /> Approve &amp; create invoice
                 </button>
+              ) : (
+                selected.convertedProject &&
+                onCreateInvoiceForConverted && (
+                  <button
+                    type="button"
+                    className="btn btn-outline-dark"
+                    onClick={() => {
+                      const target = selected;
+                      setSelected(null);
+                      onCreateInvoiceForConverted(target);
+                    }}
+                  >
+                    <FilePlus2 size={15} aria-hidden="true" /> Create invoice for project
+                  </button>
+                )
               )}
             </div>
           </div>
@@ -346,11 +443,11 @@ export function AdminInquiries({
       )}
 
       {convertTarget && (
-        <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Convert inquiry to project">
+        <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Approve inquiry and create project">
           <div className="dbd-admin-modal">
             <div className="dbd-admin-panel-head">
               <div>
-                <h3>Convert to Client &amp; Project</h3>
+                <h3>Approve Inquiry &amp; Quote</h3>
                 <p>
                   {convertTarget.reference} · {convertTarget.business_name}
                 </p>
@@ -361,40 +458,122 @@ export function AdminInquiries({
             </div>
             <form className="dbd-admin-form-grid" onSubmit={submitConversion}>
               <label>
-                Owner-approved quote total (₦ NGN)
+                Client email (required for emailed PDF invoices &amp; receipts)
                 <input
-                  type="number"
-                  min={0}
-                  step="100"
-                  required
-                  value={quoteNaira}
-                  onChange={(e) => setQuoteNaira(e.target.value)}
+                  type="email"
+                  placeholder="client@business.com"
+                  value={convEmail}
+                  onChange={(e) => setConvEmail(e.target.value)}
                 />
-                <small>
-                  Stored in kobo: {formatNgnFromKobo(Math.round((Number(quoteNaira) || 0) * 100))}
-                </small>
+                <small>Original contact: {convertTarget.contact_info}</small>
               </label>
               <label>
-                Initial project stage
-                <select value={convStage} onChange={(e) => setConvStage(e.target.value as AdminProject['stage'])}>
-                  <option value="agreed">Agreed</option>
-                  <option value="in_progress">In progress</option>
-                  <option value="review">Review</option>
-                  <option value="on_hold">On hold</option>
-                </select>
+                Agreed project scope
+                <textarea
+                  rows={3}
+                  required
+                  maxLength={1500}
+                  value={convScope}
+                  onChange={(e) => setConvScope(e.target.value)}
+                />
               </label>
-              <label>
-                Next milestone / action
-                <input value={convNext} onChange={(e) => setConvNext(e.target.value)} maxLength={240} />
-              </label>
-              <label>
-                Target due date (optional)
-                <input type="date" value={convDue} onChange={(e) => setConvDue(e.target.value)} />
+              <div className="dbd-admin-two-col">
+                <label>
+                  Approved quote total (₦ NGN)
+                  <input
+                    type="number"
+                    min={0}
+                    step="100"
+                    required
+                    value={quoteNaira}
+                    onChange={(e) => setQuoteNaira(e.target.value)}
+                  />
+                  <small>
+                    {formatNgnFromKobo(Math.round((Number(quoteNaira) || 0) * 100))}
+                  </small>
+                </label>
+                <label>
+                  Initial project stage
+                  <select value={convStage} onChange={(e) => setConvStage(e.target.value as AdminProject['stage'])}>
+                    <option value="agreed">Agreed</option>
+                    <option value="in_progress">In progress</option>
+                    <option value="review">Review</option>
+                    <option value="on_hold">On hold</option>
+                  </select>
+                </label>
+              </div>
+              <div className="dbd-admin-two-col">
+                <label>
+                  Next action
+                  <input value={convNext} onChange={(e) => setConvNext(e.target.value)} maxLength={240} />
+                </label>
+                <label>
+                  Target due date (optional)
+                  <input type="date" value={convDue} onChange={(e) => setConvDue(e.target.value)} />
+                </label>
+              </div>
+              <label className="dbd-admin-checkbox-row">
+                <input
+                  type="checkbox"
+                  checked={openInvoiceBuilder}
+                  onChange={(e) => setOpenInvoiceBuilder(e.target.checked)}
+                />
+                <span>Open itemized invoice builder immediately after approving</span>
               </label>
               <button type="submit" className="btn btn-blue" disabled={busy}>
-                Confirm conversion
+                {busy ? 'Approving…' : openInvoiceBuilder ? 'Approve & continue to invoice' : 'Approve & save project'}
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {retryTarget && onRetryNotification && (
+        <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirm notification email retry">
+          <div className="dbd-admin-modal">
+            <div className="dbd-admin-panel-head">
+              <div>
+                <h3>Check owner inbox before retrying</h3>
+                <p>{retryTarget.reference} · {retryTarget.business_name}</p>
+              </div>
+              <button type="button" className="dbd-admin-close" onClick={() => setRetryTarget(null)}>
+                Close
+              </button>
+            </div>
+            <p style={{ margin: 0, fontSize: 13.5, color: '#334155' }}>
+              The email server accepted or timed out during the previous send attempt. To avoid duplicate emails, confirm that this request notification is not already in the owner inbox.
+            </p>
+            <label className="dbd-admin-checkbox-row">
+              <input
+                type="checkbox"
+                checked={confirmNotInInbox}
+                onChange={(e) => {
+                  setConfirmNotInInbox(e.target.checked);
+                  setRetryError('');
+                }}
+              />
+              <span>I checked the owner inbox/spam and confirmed {retryTarget.reference} did not arrive.</span>
+            </label>
+            {retryError && <p className="field-error" role="alert">{retryError}</p>}
+            <button
+              type="button"
+              className="btn btn-blue"
+              disabled={!confirmNotInInbox || busy}
+              onClick={async () => {
+                setBusy(true);
+                setRetryError('');
+                try {
+                  await onRetryNotification(retryTarget.id, true);
+                  setRetryTarget(null);
+                } catch (err) {
+                  setRetryError(err instanceof Error ? err.message : 'Unable to resend notification.');
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              <Mail size={15} /> {busy ? 'Sending…' : 'Send notification email'}
+            </button>
           </div>
         </div>
       )}

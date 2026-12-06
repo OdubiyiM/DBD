@@ -42,9 +42,11 @@ export function AdminSettingsView({
   integrations: {
     supabaseConfigured: boolean;
     ownerAuthConfigured: boolean;
-    paystackMode: 'test';
+    paystackMode: 'test' | 'live';
     paystackTestConfigured: boolean;
+    paystackLiveConfigured?: boolean;
     paystackLiveEnabled: boolean;
+    smtpConfigured?: boolean;
     geminiConfigured: boolean;
   };
   isSandbox: boolean;
@@ -78,7 +80,9 @@ export function AdminSettingsView({
               Postgres &amp; RLS
             </h3>
             <p>{integrations.supabaseConfigured ? 'Connected (Server service role + RLS active)' : 'Not configured'}</p>
-            <small>Run /supabase/migrations/001_dbd_owner_v1.sql and set SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY.</small>
+            <small>
+              Apply migrations 001–004 under /supabase/migrations and set SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY.
+            </small>
           </div>
 
           <div className="dbd-admin-setting-card">
@@ -86,15 +90,24 @@ export function AdminSettingsView({
               <Lock size={16} /> Paystack Payment Gateway
             </h3>
             <p>
-              Mode: <strong>TEST ONLY</strong> · Live payments blocked ({integrations.paystackTestConfigured ? 'sk_test_ active' : 'sk_test_ unset'})
+              Active mode: <strong>{integrations.paystackMode.toUpperCase()}</strong> · Test:{' '}
+              {integrations.paystackTestConfigured ? 'active' : 'unset'} · Live:{' '}
+              {integrations.paystackLiveEnabled ? 'enabled' : integrations.paystackLiveConfigured ? 'keyed (gated off)' : 'disabled'}
             </p>
-            <small>Invoice-first verification with raw SHA-512 webhook HMAC and immutable receipt snapshots.</small>
+            <small>
+              Server-side Transaction Initialize + raw HMAC-SHA512 webhook verification with mode-isolated settlement.
+            </small>
           </div>
 
           <div className="dbd-admin-setting-card">
-            <h3>Ask Dara Gemini AI</h3>
-            <p>{integrations.geminiConfigured ? 'GEMINI_API_KEY present server-side' : 'Not configured (FAQ fallback mode)'}</p>
-            <small>Server-side proxy /api/chat with deterministic FAQ fallback on unavailable/503 responses.</small>
+            <h3>Ask Dara AI &amp; Email Outbox</h3>
+            <p>
+              AI: {integrations.geminiConfigured ? 'Configured' : 'FAQ fallback'} · SMTP:{' '}
+              {integrations.smtpConfigured ? 'Configured' : 'Not configured'}
+            </p>
+            <small>
+              Automatic inquiry alerts, customer invoice PDFs, and verified receipt PDFs via durable outbox tracking.
+            </small>
           </div>
         </div>
       </section>

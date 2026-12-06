@@ -1,5 +1,5 @@
 import { handlePaystackWebhook } from '../../server/paystackService.js';
-import { readRawBody, sendJson, type ServerlessRequest } from '../../server/httpHelpers.js';
+import { extractSafeOrigin, readRawBody, sendJson, type ServerlessRequest } from '../../server/httpHelpers.js';
 
 export const config = {
   api: {
@@ -22,6 +22,8 @@ export default async function handler(req: ServerlessRequest, res: import('node:
     return;
   }
 
-  const result = await handlePaystackWebhook(rawBody, req.headers['x-paystack-signature']);
+  const result = await handlePaystackWebhook(rawBody, req.headers['x-paystack-signature'], {
+    requestOrigin: extractSafeOrigin(req),
+  });
   sendJson(res, result.status, result.body, result.headers);
 }

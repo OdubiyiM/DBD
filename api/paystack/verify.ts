@@ -1,6 +1,7 @@
 import { handlePaystackVerify } from '../../server/paystackService.js';
 import {
   extractClientIp,
+  extractSafeOrigin,
   readJsonBody,
   sendJson,
   type ServerlessRequest,
@@ -19,10 +20,12 @@ export default async function handler(req: ServerlessRequest, res: import('node:
     const qRef = req.query?.reference ?? url.searchParams.get('reference') ?? '';
     const qReqCode = req.query?.requestCode ?? url.searchParams.get('request_code') ?? '';
     const qInv = req.query?.invoiceNumber ?? url.searchParams.get('invoice') ?? '';
+    const qTok = req.query?.token ?? url.searchParams.get('token') ?? '';
     target = {
       reference: Array.isArray(qRef) ? qRef[0] : qRef,
       requestCode: Array.isArray(qReqCode) ? qReqCode[0] : qReqCode,
       invoiceNumber: Array.isArray(qInv) ? qInv[0] : qInv,
+      token: Array.isArray(qTok) ? qTok[0] : qTok,
     };
   } else {
     try {
@@ -33,6 +36,8 @@ export default async function handler(req: ServerlessRequest, res: import('node:
     }
   }
 
-  const result = await handlePaystackVerify(target, extractClientIp(req));
+  const result = await handlePaystackVerify(target, extractClientIp(req), fetch, {
+    requestOrigin: extractSafeOrigin(req),
+  });
   sendJson(res, result.status, result.body, result.headers);
 }

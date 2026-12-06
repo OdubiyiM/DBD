@@ -14,19 +14,27 @@ import {
   getPaystackKeyState,
   issueScopedInvoiceToken,
   isAllowedPaystackHostedUrl,
+  type PaystackMode,
 } from './paystackService.js';
 import {
+  extractValidSingleEmail,
   getSmtpConfigState,
   sendInquiryNotificationEmail,
   type MailTransporterLike,
   type SmtpConfigState,
 } from './mailService.js';
+import { generateBillingPdfBuffer } from './pdfService.js';
+import {
+  deliverInvoiceEmailWithOutbox,
+  deliverReceiptEmailWithOutbox,
+} from './billingOutboxService.js';
 
 export interface AdminServiceResult {
   status: number;
   headers?: Record<string, string>;
   body: unknown;
   rawText?: string;
+  rawBuffer?: Buffer;
 }
 
 const PUBLIC_INQUIRY_RATE = new Map<string, number[]>();
@@ -122,12 +130,25 @@ async function deliverInquiryNotification(
   errorCode?: string;
 }> {
   const cfg = options?.smtpConfigOverride ?? getSmtpConfigState();
-  const claim = await repo.claimRequestNotification({
-    inquiryId: inquiry.id,
-    inquiryReference: inquiry.reference,
-    recipientEmail: cfg.receiver,
-    allowAmbiguousRetry: options?.allowAmbiguousRetry,
-  });
+  let claim: Awaited<ReturnType<DbdRepository['claimRequestNotification']>>;
+  try {
+    claim = await repo.claimRequestNotification({
+      inquiryId: inquiry.id,
+      inquiryReference: inquiry.reference,
+      recipientEmail: cfg.receiver,
+      allowAmbiguousRetry: options?.allowAmbiguousRetry,
+    });
+  } catch (err) {
+    console.warn(
+      '[DBD] Notification claim failed safely:',
+      err instanceof Error ? err.message : err,
+    );
+    return {
+      notificationStatus: 'pending',
+      ambiguousDelivery: false,
+      errorCode: 'NOTIFICATION_CLAIM_FAILED',
+    };
+  }
 
   if (!claim.available) {
     try {
@@ -150,7 +171,7 @@ async function deliverInquiryNotification(
     }
     return {
       notificationStatus: 'pending',
-      ambiguousDelivery: claim.ambiguousDelivery,
+      ambiguousDelivery: claim.ambiguousDelivery || claim.status === 'sending',
     };
   }
 
@@ -160,28 +181,66 @@ async function deliverInquiryNotification(
   });
 
   if (sendResult.ok) {
-    await repo.markRequestNotificationSent(inquiry.id, sendResult.messageId);
-    await repo.recordActivity({
-      actor_email: options?.actorEmail || 'public-website',
-      action: 'inquiry.notification_sent',
-      entity_type: 'inquiry',
-      entity_id: inquiry.reference,
-      summary: `Sent request notification email for ${inquiry.reference}`,
-    });
+    // Post-send DB tracking errors must NEVER crash the public endpoint or trigger duplicate sends
+    let trackingFailed = false;
+    try {
+      await repo.markRequestNotificationSent(inquiry.id, sendResult.messageId);
+    } catch (err) {
+      trackingFailed = true;
+      console.warn(
+        '[DBD] Post-SMTP request_notifications tracking update failed (mail already accepted):',
+        err instanceof Error ? err.message : err,
+      );
+    }
+
+    try {
+      await repo.recordActivity({
+        actor_email: options?.actorEmail || 'public-website',
+        action: trackingFailed ? 'inquiry.notification_pending' : 'inquiry.notification_sent',
+        entity_type: 'inquiry',
+        entity_id: inquiry.reference,
+        summary: trackingFailed
+          ? `SMTP accepted request email for ${inquiry.reference}, awaiting durable tracking update`
+          : `Sent request notification email for ${inquiry.reference}`,
+      });
+    } catch {
+      // Secondary audit log failure must not fail the intake response
+    }
+
+    if (trackingFailed) {
+      return {
+        notificationStatus: 'pending',
+        ambiguousDelivery: true,
+        errorCode: 'TRACKING_UPDATE_FAILED',
+      };
+    }
+
     return { notificationStatus: 'sent', ambiguousDelivery: false };
   }
 
-  await repo.markRequestNotificationFailed(inquiry.id, {
-    error: sendResult.sanitizedError,
-    ambiguousDelivery: sendResult.ambiguousDelivery,
-  });
-  await repo.recordActivity({
-    actor_email: options?.actorEmail || 'public-website',
-    action: sendResult.unconfigured ? 'inquiry.notification_pending' : 'inquiry.notification_failed',
-    entity_type: 'inquiry',
-    entity_id: inquiry.reference,
-    summary: `${sendResult.unconfigured ? 'Pending' : 'Failed'} email notification for ${inquiry.reference} (${sendResult.errorCode}${sendResult.ambiguousDelivery ? ', ambiguous' : ''})`,
-  });
+  try {
+    await repo.markRequestNotificationFailed(inquiry.id, {
+      error: sendResult.sanitizedError,
+      ambiguousDelivery: sendResult.ambiguousDelivery,
+    });
+  } catch (err) {
+    console.warn(
+      '[DBD] markRequestNotificationFailed warning:',
+      err instanceof Error ? err.message : err,
+    );
+  }
+
+  try {
+    await repo.recordActivity({
+      actor_email: options?.actorEmail || 'public-website',
+      action: sendResult.unconfigured ? 'inquiry.notification_pending' : 'inquiry.notification_failed',
+      entity_type: 'inquiry',
+      entity_id: inquiry.reference,
+      summary: `${sendResult.unconfigured ? 'Pending' : 'Failed'} email notification for ${inquiry.reference} (${sendResult.errorCode}${sendResult.ambiguousDelivery ? ', ambiguous' : ''})`,
+    });
+  } catch {
+    // Secondary audit log failure must not crash the intake endpoint
+  }
 
   return {
     notificationStatus: 'pending',
@@ -324,13 +383,17 @@ export async function handlePublicInquiryCreate(
     converted_project_id: null,
   });
 
-  await repo.recordActivity({
-    actor_email: 'public-website',
-    action: 'inquiry.created',
-    entity_type: 'inquiry',
-    entity_id: created.reference,
-    summary: `New website inquiry ${created.reference} from ${created.business_name} (${created.plan_id})`,
-  });
+  try {
+    await repo.recordActivity({
+      actor_email: 'public-website',
+      action: 'inquiry.created',
+      entity_type: 'inquiry',
+      entity_id: created.reference,
+      summary: `New website inquiry ${created.reference} from ${created.business_name} (${created.plan_id})`,
+    });
+  } catch {
+    // Secondary audit log failure must not block inquiry intake
+  }
 
   const delivery = await deliverInquiryNotification(repo, created, mailOptions);
 
@@ -356,6 +419,7 @@ export interface AdminRouteInput {
   query?: Record<string, string | undefined>;
   body?: unknown;
   headers: Record<string, string | string[] | undefined>;
+  requestOrigin?: string;
   repoOverride?: DbdRepository;
   verifierOverride?: OwnerVerifier;
   paystackFetchOverride?: typeof fetch;
@@ -379,8 +443,9 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         ok: true,
         supabaseConfigured: supa.configured,
         ownerAuthConfigured: supa.authConfigured,
-        paystackMode: paystack.mode,
-        paystackTestConfigured: paystack.configured,
+        paystackMode: paystack.activeMode,
+        paystackTestConfigured: paystack.testConfigured,
+        paystackLiveConfigured: paystack.liveConfigured,
         paystackLiveEnabled: paystack.liveEnabled,
         geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
       },
@@ -538,8 +603,9 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
           supabaseConfigured: supa.configured,
           ownerAuthConfigured: supa.authConfigured,
           allowlistCount: supa.allowlistEmails.length,
-          paystackMode: paystack.mode,
-          paystackTestConfigured: paystack.configured,
+          paystackMode: paystack.activeMode,
+          paystackTestConfigured: paystack.testConfigured,
+          paystackLiveConfigured: paystack.liveConfigured,
           paystackLiveEnabled: paystack.liveEnabled,
           geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
         },
@@ -549,8 +615,15 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
 
   // 2. INQUIRIES LIST / CREATE / UPDATE / CONVERT
   if (route === 'inquiries' && method === 'GET') {
-    const [inquiries, projects] = await Promise.all([repo.listInquiries(), repo.listProjects()]);
+    const [inquiries, projects, clients, notifications] = await Promise.all([
+      repo.listInquiries(),
+      repo.listProjects(),
+      repo.listClients(),
+      repo.listRequestNotifications().catch(() => []),
+    ]);
     const projectMap = new Map(projects.map((p) => [p.id, p]));
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+    const notifMap = new Map(notifications.map((n) => [n.inquiry_id, n]));
     const search = (query.q || '').trim().toLowerCase();
     const statusFilter = (query.status || '').trim().toLowerCase();
 
@@ -567,10 +640,23 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
       status: 200,
       body: {
         ok: true,
-        inquiries: filtered.map((inq) => ({
-          ...inq,
-          convertedProject: inq.converted_project_id ? projectMap.get(inq.converted_project_id) || null : null,
-        })),
+        inquiries: filtered.map((inq) => {
+          const notif = notifMap.get(inq.id);
+          return {
+            ...inq,
+            convertedProject: inq.converted_project_id ? projectMap.get(inq.converted_project_id) || null : null,
+            convertedClient: inq.converted_client_id ? clientMap.get(inq.converted_client_id) || null : null,
+            notification: notif
+              ? {
+                  status: notif.status,
+                  ambiguousDelivery: notif.ambiguous_delivery,
+                  attempts: notif.attempts,
+                  lastError: notif.last_error,
+                  sentAt: notif.sent_at,
+                }
+              : null,
+          };
+        }),
       },
     };
   }
@@ -713,14 +799,24 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
     const dueDate =
       typeof body.dueDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(body.dueDate) ? body.dueDate : inq.target_date;
 
-    const emailMatch = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(inq.contact_info) ? inq.contact_info : null;
+    const explicitEmail = typeof body.clientEmail === 'string' ? extractValidSingleEmail(body.clientEmail) : null;
+    const contactEmail = extractValidSingleEmail(inq.contact_info);
+    const resolvedEmail = explicitEmail || contactEmail;
+    const resolvedPhone = contactEmail ? null : inq.contact_info;
+
     const client = await repo.createClient({
       business_name: inq.business_name,
       contact_name: inq.contact_name,
-      email: emailMatch,
-      phone: emailMatch ? null : inq.contact_info,
+      email: resolvedEmail,
+      phone: resolvedPhone,
       notes: inq.owner_notes,
     });
+
+    const paystack = getPaystackKeyState();
+    const projectMode: PaystackMode =
+      typeof body.mode === 'string' && body.mode.trim().toLowerCase() === 'live' && paystack.liveEnabled
+        ? 'live'
+        : paystack.activeMode;
 
     const project = await repo.createProject({
       reference: makeRef('DBD-PRJ'),
@@ -733,7 +829,7 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
       scope_summary: scopeSummary,
       next_action: nextAction,
       due_date: dueDate,
-      mode: 'test',
+      mode: projectMode,
     });
 
     const updatedInq = await repo.updateInquiry(inq.id, {
@@ -774,14 +870,14 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
     }
 
     const confirmNotInInbox = body.confirmNotInInbox === true;
-    if (existingNotif?.ambiguous_delivery && !confirmNotInInbox) {
+    if ((existingNotif?.ambiguous_delivery || existingNotif?.status === 'sending') && !confirmNotInInbox) {
       return {
         status: 409,
         body: {
           ok: false,
           error: 'ambiguous_delivery',
           message:
-            'Previous SMTP send timed out or dropped mid-transfer. Check the owner inbox before retrying, or pass confirmNotInInbox: true.',
+            'Previous SMTP send may already have been accepted (or timed out mid-transfer). Check the owner inbox before retrying, or confirm the email is not there.',
         },
       };
     }
@@ -862,18 +958,25 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
     return { status: 200, body: { ok: true, project: updated } };
   }
 
-  // 4. INVOICES LIST, CREATE, ISSUE/FREEZE/VOID/REISSUE
+  // 4. INVOICES LIST, PDF, CREATE, ISSUE/FREEZE/VOID/REISSUE, RETRY EMAIL
   if (route === 'invoices' && method === 'GET') {
-    const [invoices, items, clients, projects, receipts] = await Promise.all([
+    const [invoices, items, clients, projects, receipts, outbox] = await Promise.all([
       repo.listInvoices(),
       repo.listAllInvoiceItems(),
       repo.listClients(),
       repo.listProjects(),
       repo.listReceipts(),
+      repo.listBillingEmailOutbox().catch(() => []),
     ]);
     const clientMap = new Map(clients.map((c) => [c.id, c]));
     const projectMap = new Map(projects.map((p) => [p.id, p]));
     const receiptByInv = new Map(receipts.map((r) => [r.invoice_id, r]));
+    const invEmailMap = new Map<string, typeof outbox[number]>();
+    const recEmailMap = new Map<string, typeof outbox[number]>();
+    for (const row of outbox) {
+      if (row.email_type === 'invoice') invEmailMap.set(row.invoice_id, row);
+      if (row.email_type === 'receipt') recEmailMap.set(row.invoice_id, row);
+    }
 
     return {
       status: 200,
@@ -881,24 +984,141 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         ok: true,
         clients,
         projects,
-        invoices: invoices.map((inv) => ({
-          ...inv,
-          items: items.filter((it) => it.invoice_id === inv.id),
-          client: clientMap.get(inv.client_id) || null,
-          project: inv.project_id ? projectMap.get(inv.project_id) || null : null,
-          receipt: receiptByInv.get(inv.id) || null,
-        })),
+        invoices: invoices.map((inv) => {
+          const invMail = invEmailMap.get(inv.id);
+          const recMail = recEmailMap.get(inv.id);
+          return {
+            ...inv,
+            items: items.filter((it) => it.invoice_id === inv.id),
+            client: clientMap.get(inv.client_id) || null,
+            project: inv.project_id ? projectMap.get(inv.project_id) || null : null,
+            receipt: receiptByInv.get(inv.id) || null,
+            emailOutbox: {
+              invoice: invMail
+                ? {
+                    status: invMail.status,
+                    ambiguousDelivery: invMail.ambiguous_delivery,
+                    recipientEmail: invMail.recipient_email,
+                    lastError: invMail.last_error,
+                    sentAt: invMail.sent_at,
+                    attempts: invMail.attempts,
+                  }
+                : null,
+              receipt: recMail
+                ? {
+                    status: recMail.status,
+                    ambiguousDelivery: recMail.ambiguous_delivery,
+                    recipientEmail: recMail.recipient_email,
+                    lastError: recMail.last_error,
+                    sentAt: recMail.sent_at,
+                    attempts: recMail.attempts,
+                  }
+                : null,
+            },
+          };
+        }),
       },
+    };
+  }
+
+  if (route === 'invoices/pdf' && method === 'GET') {
+    const id = (query.id || '').trim();
+    const invoiceNumber = (query.invoiceNumber || '').trim();
+    const docType = query.doc === 'receipt' ? 'receipt' : 'invoice';
+
+    const inv = id
+      ? await repo.getInvoiceById(id)
+      : invoiceNumber
+        ? await repo.getInvoiceByLookup(invoiceNumber)
+        : null;
+    if (!inv) {
+      return { status: 404, body: { ok: false, error: 'not_found', message: 'Invoice not found.' } };
+    }
+
+    const [items, client, receipt] = await Promise.all([
+      repo.listInvoiceItems(inv.id),
+      repo.getClientById(inv.client_id),
+      repo.getReceiptByInvoiceId(inv.id),
+    ]);
+
+    if (docType === 'receipt' && (inv.status !== 'paid' || !receipt)) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: 'receipt_not_ready',
+          message: 'Receipt PDF is only available after payment is verified.',
+        },
+      };
+    }
+
+    const pdfBuf = await generateBillingPdfBuffer({
+      docType,
+      invoiceNumber: inv.invoice_number,
+      quoteRef: inv.quote_ref,
+      paymentStage: inv.stage_label,
+      status: inv.status,
+      mode: inv.mode,
+      issuedAt: inv.issued_at || inv.created_at,
+      dueDate: inv.due_date,
+      customerName: client?.business_name || 'Approved Client',
+      customerContactName: client?.contact_name || null,
+      customerEmail: client?.email || client?.phone || 'Not supplied',
+      customerPhone: client?.phone || null,
+      lineItems: items.map((it) => ({
+        name: it.name,
+        description: it.description,
+        quantity: it.quantity,
+        unitAmountKobo: it.unit_amount_kobo,
+        lineTotalKobo: it.line_total_kobo,
+      })),
+      amountDueKobo: inv.amount_due_kobo,
+      amountPaidKobo: inv.amount_paid_kobo,
+      balanceKobo: inv.balance_kobo,
+      note: inv.note,
+      paymentRef: receipt?.snapshot?.providerReference
+        ? String(receipt.snapshot.providerReference)
+        : inv.paystack_request_code,
+      receiptNumber: receipt?.receipt_number || null,
+      verifiedAt: receipt?.issued_at || null,
+      verificationSource: docType === 'receipt' ? 'paystack_server_verified' : null,
+    });
+
+    const filenameBase = (
+      docType === 'receipt' && receipt ? receipt.receipt_number : inv.invoice_number
+    ).replace(/[^A-Za-z0-9_.-]/g, '_');
+
+    return {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="${filenameBase}.pdf"`,
+        'Cache-Control': 'no-store',
+      },
+      body: null,
+      rawBuffer: pdfBuf,
     };
   }
 
   if (route === 'invoices' && method === 'POST') {
     const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
-    const requestedMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : 'test';
-    if (requestedMode !== 'test') {
+    const paystack = getPaystackKeyState();
+    const rawMode = typeof body.mode === 'string' && body.mode.trim() ? body.mode.trim().toLowerCase() : paystack.activeMode;
+    if (rawMode !== 'test' && rawMode !== 'live') {
+      return {
+        status: 400,
+        body: { ok: false, error: 'invalid_mode', message: 'Invoice mode must be test or live.' },
+      };
+    }
+    const requestedMode: PaystackMode = rawMode;
+    if (requestedMode === 'live' && !paystack.liveEnabled) {
       return {
         status: 403,
-        body: { ok: false, error: 'live_mode_blocked', message: 'Only Paystack Test Mode invoices are enabled in V1.0.' },
+        body: {
+          ok: false,
+          error: 'live_mode_blocked',
+          message: 'Live Paystack payments are disabled on this server. Set PAYSTACK_LIVE_ENABLED=true and configure PAYSTACK_LIVE_SECRET_KEY (sk_live_...) first.',
+        },
       };
     }
 
@@ -910,8 +1130,20 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
     if (!client && (clientId || !draftClient || !field('businessName', 140) || !field('contactName', 140) || (!field('email', 254) && !field('phone', 40)))) {
       return { status: 400, body: { ok: false, error: 'invalid_client', message: 'Select a client or enter their name, business and email or phone.' } };
     }
-    if (!client && field('email', 254) && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(field('email', 254))) {
+    if (!client && field('email', 254) && !extractValidSingleEmail(field('email', 254))) {
       return { status: 400, body: { ok: false, error: 'invalid_email', message: 'Enter a valid email address.' } };
+    }
+
+    // Allow attaching/updating a client email cleanly during invoice creation
+    const explicitClientEmailRaw = typeof body.clientEmail === 'string' ? body.clientEmail.trim() : '';
+    if (client && explicitClientEmailRaw) {
+      const validOverrideEmail = extractValidSingleEmail(explicitClientEmailRaw);
+      if (!validOverrideEmail) {
+        return { status: 400, body: { ok: false, error: 'invalid_email', message: 'Enter a valid client email address.' } };
+      }
+      if (validOverrideEmail !== client.email) {
+        client = (await repo.updateClient(client.id, { email: validOverrideEmail })) || client;
+      }
     }
 
     const project = projectId ? await repo.getProjectById(projectId) : null;
@@ -1003,10 +1235,15 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
     const invoiceNumber = makeRef('DBD-INV');
     const scoped = issueScopedInvoiceToken(invoiceNumber);
 
-    if (!client) client = await repo.createClient({
-      business_name: field('businessName', 140), contact_name: field('contactName', 140),
-      email: field('email', 254) || null, phone: field('phone', 40) || null, notes: '',
-    });
+    if (!client) {
+      client = await repo.createClient({
+        business_name: field('businessName', 140),
+        contact_name: field('contactName', 140),
+        email: extractValidSingleEmail(field('email', 254)) || null,
+        phone: field('phone', 40) || null,
+        notes: '',
+      });
+    }
     const nowIso = new Date().toISOString();
     const { invoice, items } = await repo.createInvoice(
       {
@@ -1029,7 +1266,7 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         hosted_invoice_url:
           hostedUrlRaw || (requestCodeRaw ? `https://paystack.com/pay/${encodeURIComponent(requestCodeRaw)}` : null),
         access_token_hash: scoped.tokenHash,
-        mode: 'test',
+        mode: requestedMode,
         note: typeof body.note === 'string' ? body.note.trim().slice(0, 600) : '',
       },
       parsedItems,
@@ -1040,8 +1277,21 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
       action: issueNow ? 'invoice.issued' : 'invoice.drafted',
       entity_type: 'invoice',
       entity_id: invoice.invoice_number,
-      summary: `${issueNow ? 'Issued' : 'Drafted'} ${invoice.invoice_number} (₦${(invoice.amount_due_kobo / 100).toLocaleString('en-NG')})`,
+      summary: `${issueNow ? 'Issued' : 'Drafted'} ${invoice.invoice_number} (₦${(invoice.amount_due_kobo / 100).toLocaleString('en-NG')}, ${requestedMode})`,
     });
+
+    const invoiceEmail = issueNow
+      ? await deliverInvoiceEmailWithOutbox(repo, {
+          invoice,
+          items,
+          client,
+          scopedToken: scoped.token,
+          requestOrigin: input.requestOrigin,
+          actorEmail: owner.email,
+          transporterOverride: input.transporterOverride,
+          smtpConfigOverride: input.smtpConfigOverride,
+        })
+      : null;
 
     return {
       status: 201,
@@ -1049,6 +1299,7 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         ok: true,
         invoice: { ...invoice, items },
         customerAccessToken: scoped.token,
+        invoiceEmail,
       },
     };
   }
@@ -1065,10 +1316,12 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         return { status: 409, body: { ok: false, error: 'invalid_state', message: 'Only draft invoices can be issued.' } };
       }
       const nowIso = new Date().toISOString();
+      const scoped = issueScopedInvoiceToken(existing.invoice_number);
       const updated = await repo.updateInvoice(id, {
         status: 'issued',
         issued_at: existing.issued_at || nowIso,
         frozen_at: existing.frozen_at || nowIso,
+        access_token_hash: existing.access_token_hash || scoped.tokenHash,
       });
       await repo.recordActivity({
         actor_email: owner.email,
@@ -1077,7 +1330,25 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         entity_id: existing.invoice_number,
         summary: `Issued and froze invoice ${existing.invoice_number}`,
       });
-      return { status: 200, body: { ok: true, invoice: updated } };
+      const [items, client] = await Promise.all([
+        repo.listInvoiceItems(id),
+        repo.getClientById(existing.client_id),
+      ]);
+      const finalInv = updated || existing;
+      const invoiceEmail = await deliverInvoiceEmailWithOutbox(repo, {
+        invoice: finalInv,
+        items,
+        client,
+        scopedToken: scoped.token,
+        requestOrigin: input.requestOrigin,
+        actorEmail: owner.email,
+        transporterOverride: input.transporterOverride,
+        smtpConfigOverride: input.smtpConfigOverride,
+      });
+      return {
+        status: 200,
+        body: { ok: true, invoice: finalInv, customerAccessToken: scoped.token, invoiceEmail },
+      };
     }
 
     if (action === 'void') {
@@ -1099,8 +1370,18 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
       if (existing.status === 'paid') {
         return { status: 409, body: { ok: false, error: 'cannot_reissue_paid', message: 'Paid invoices cannot be reissued.' } };
       }
+      const paystack = getPaystackKeyState();
+      if (existing.mode === 'live' && !paystack.liveEnabled) {
+        return {
+          status: 403,
+          body: { ok: false, error: 'live_mode_blocked', message: 'Cannot reissue a live invoice while live payments are disabled.' },
+        };
+      }
       await repo.updateInvoice(id, { status: 'void', balance_kobo: 0 });
-      const oldItems = await repo.listInvoiceItems(id);
+      const [oldItems, client] = await Promise.all([
+        repo.listInvoiceItems(id),
+        repo.getClientById(existing.client_id),
+      ]);
       const newNum = makeRef('DBD-INV');
       const scoped = issueScopedInvoiceToken(newNum);
       const nowIso = new Date().toISOString();
@@ -1124,7 +1405,7 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
           paystack_request_code: null,
           hosted_invoice_url: null,
           access_token_hash: scoped.tokenHash,
-          mode: 'test',
+          mode: existing.mode,
           note: `Reissued from voided invoice ${existing.invoice_number}. ${existing.note}`.trim(),
         },
         oldItems.map((it, idx) => ({
@@ -1144,7 +1425,27 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         entity_id: invoice.invoice_number,
         summary: `Voided ${existing.invoice_number} and reissued ${invoice.invoice_number}`,
       });
-      return { status: 201, body: { ok: true, invoice: { ...invoice, items }, customerAccessToken: scoped.token } };
+
+      const invoiceEmail = await deliverInvoiceEmailWithOutbox(repo, {
+        invoice,
+        items,
+        client,
+        scopedToken: scoped.token,
+        requestOrigin: input.requestOrigin,
+        actorEmail: owner.email,
+        transporterOverride: input.transporterOverride,
+        smtpConfigOverride: input.smtpConfigOverride,
+      });
+
+      return {
+        status: 201,
+        body: {
+          ok: true,
+          invoice: { ...invoice, items },
+          customerAccessToken: scoped.token,
+          invoiceEmail,
+        },
+      };
     }
 
     if (action === 'attach_paystack') {
@@ -1169,7 +1470,7 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         action: 'invoice.paystack_linked',
         entity_type: 'invoice',
         entity_id: existing.invoice_number,
-        summary: `Linked Paystack Test ${reqCode} to ${existing.invoice_number}`,
+        summary: `Linked Paystack ${existing.mode} ${reqCode} to ${existing.invoice_number}`,
       });
       return { status: 200, body: { ok: true, invoice: updated } };
     }
@@ -1181,6 +1482,103 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
     }
 
     return { status: 400, body: { ok: false, error: 'invalid_action', message: 'Unsupported invoice action.' } };
+  }
+
+  if (route === 'invoices/retry-email' && method === 'POST') {
+    const body = (input.body && typeof input.body === 'object' ? input.body : {}) as Record<string, unknown>;
+    const invoiceId = typeof body.invoiceId === 'string' ? body.invoiceId.trim() : '';
+    const emailType = body.emailType === 'receipt' ? 'receipt' : body.emailType === 'invoice' ? 'invoice' : null;
+    if (!invoiceId || !emailType) {
+      return { status: 400, body: { ok: false, error: 'invalid_request', message: 'invoiceId and emailType (invoice or receipt) are required.' } };
+    }
+
+    const inv = await repo.getInvoiceById(invoiceId);
+    if (!inv) return { status: 404, body: { ok: false, error: 'not_found', message: 'Invoice not found.' } };
+
+    if (emailType === 'invoice' && (inv.status === 'draft' || inv.status === 'void')) {
+      return { status: 409, body: { ok: false, error: 'invalid_state', message: 'Draft or void invoices cannot be emailed.' } };
+    }
+
+    const [items, initialClient, receipt] = await Promise.all([
+      repo.listInvoiceItems(inv.id),
+      repo.getClientById(inv.client_id),
+      repo.getReceiptByInvoiceId(inv.id),
+    ]);
+    let client = initialClient;
+
+    if (emailType === 'receipt' && (inv.status !== 'paid' || !receipt)) {
+      return { status: 409, body: { ok: false, error: 'receipt_not_ready', message: 'Payment must be verified before emailing a receipt.' } };
+    }
+
+    const overrideEmailRaw = typeof body.clientEmail === 'string' ? body.clientEmail.trim() : '';
+    if (overrideEmailRaw && client) {
+      const validOverride = extractValidSingleEmail(overrideEmailRaw);
+      if (!validOverride) {
+        return { status: 400, body: { ok: false, error: 'invalid_email', message: 'Enter a valid customer email address.' } };
+      }
+      client = (await repo.updateClient(client.id, { email: validOverride })) || client;
+    }
+
+    const existingOutbox = await repo.getBillingEmailOutboxEntry(inv.id, emailType);
+    if (existingOutbox?.status === 'sent') {
+      return { status: 200, body: { ok: true, alreadySent: true, deliveryStatus: 'sent' } };
+    }
+
+    const confirmNotInInbox = body.confirmNotInInbox === true;
+    if ((existingOutbox?.ambiguous_delivery || existingOutbox?.status === 'sending') && !confirmNotInInbox) {
+      return {
+        status: 409,
+        body: {
+          ok: false,
+          error: 'ambiguous_delivery',
+          message:
+            'A previous email attempt may already have been delivered (or timed out mid-send). Confirm the customer did not receive it before retrying.',
+        },
+      };
+    }
+
+    const scoped = issueScopedInvoiceToken(inv.invoice_number);
+    if (!inv.access_token_hash) {
+      await repo.updateInvoice(inv.id, { access_token_hash: scoped.tokenHash });
+    }
+
+    const outcome =
+      emailType === 'invoice'
+        ? await deliverInvoiceEmailWithOutbox(repo, {
+            invoice: inv,
+            items,
+            client,
+            scopedToken: scoped.token,
+            requestOrigin: input.requestOrigin,
+            actorEmail: owner.email,
+            allowAmbiguousRetry: confirmNotInInbox,
+            transporterOverride: input.transporterOverride,
+            smtpConfigOverride: input.smtpConfigOverride,
+          })
+        : await deliverReceiptEmailWithOutbox(repo, {
+            invoice: inv,
+            items,
+            client,
+            receipt: receipt!,
+            receiptNumber: receipt!.receipt_number,
+            transactionRef: String(receipt!.snapshot?.providerReference || inv.paystack_request_code || inv.invoice_number),
+            verifiedAt: receipt!.issued_at,
+            verificationSource: 'paystack_server_verified',
+            scopedToken: scoped.token,
+            requestOrigin: input.requestOrigin,
+            actorEmail: owner.email,
+            allowAmbiguousRetry: confirmNotInInbox,
+            transporterOverride: input.transporterOverride,
+            smtpConfigOverride: input.smtpConfigOverride,
+          });
+
+    return {
+      status: outcome.deliveryStatus === 'sent' ? 200 : outcome.deliveryStatus === 'skipped_no_email' ? 400 : 502,
+      body: {
+        ok: outcome.deliveryStatus === 'sent',
+        ...outcome,
+      },
+    };
   }
 
   // 5. PAYMENTS & IMMUTABLE RECEIPTS
@@ -1249,7 +1647,7 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
       action: 'payment.refund_recorded',
       entity_type: 'payment',
       entity_id: payment.provider_reference,
-      summary: `Recorded test refund ₦${(refundKobo / 100).toLocaleString('en-NG')} on ${payment.provider_reference}`,
+      summary: `Recorded ${payment.mode === 'live' ? 'live' : 'test'} refund ₦${(refundKobo / 100).toLocaleString('en-NG')} on ${payment.provider_reference}`,
     });
 
     return { status: 200, body: { ok: true, payment: updatedPayment } };
@@ -1264,6 +1662,7 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
   if (route === 'settings' && method === 'GET') {
     const supa = getSupabaseEnvConfig();
     const paystack = getPaystackKeyState();
+    const smtp = getSmtpConfigState();
     return {
       status: 200,
       body: {
@@ -1276,9 +1675,11 @@ export async function handleAdminRequest(input: AdminRouteInput): Promise<AdminS
         integrations: {
           supabaseConfigured: supa.configured,
           ownerAuthConfigured: supa.authConfigured,
-          paystackMode: paystack.mode,
-          paystackTestConfigured: paystack.configured,
+          paystackMode: paystack.activeMode,
+          paystackTestConfigured: paystack.testConfigured,
+          paystackLiveConfigured: paystack.liveConfigured,
           paystackLiveEnabled: paystack.liveEnabled,
+          smtpConfigured: smtp.configured,
           geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
         },
       },

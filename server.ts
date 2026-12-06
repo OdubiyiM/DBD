@@ -4,12 +4,13 @@ import { fileURLToPath } from 'node:url';
 import { handleChatRequest } from './server/chatService.js';
 import {
   getPaystackKeyState,
+  handlePaystackInitialize,
   handlePaystackInvoiceLookup,
   handlePaystackVerify,
   handlePaystackWebhook,
 } from './server/paystackService.js';
 import { handleAdminRequest, handlePublicInquiryCreate } from './server/adminService.js';
-import { extractClientIp } from './server/httpHelpers.js';
+import { extractClientIp, extractSafeOrigin } from './server/httpHelpers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -26,7 +27,9 @@ async function startServer() {
     express.raw({ type: 'application/json', limit: '64kb' }),
     async (req, res) => {
       const rawBuf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      const result = await handlePaystackWebhook(rawBuf, req.headers['x-paystack-signature']);
+      const result = await handlePaystackWebhook(rawBuf, req.headers['x-paystack-signature'], {
+        requestOrigin: extractSafeOrigin(req),
+      });
       if (result.headers) {
         for (const [k, v] of Object.entries(result.headers)) {
           res.setHeader(k, v);
@@ -43,8 +46,9 @@ async function startServer() {
     res.json({
       ok: true,
       aiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
-      paystackMode: paystack.mode,
-      paystackTestConfigured: paystack.configured,
+      paystackMode: paystack.activeMode,
+      paystackTestConfigured: paystack.testConfigured,
+      paystackLiveConfigured: paystack.liveConfigured,
       paystackLiveEnabled: paystack.liveEnabled,
       durableStorageConfigured: paystack.durableStorageConfigured,
       ownerAuthConfigured: paystack.ownerAuthConfigured,
@@ -84,11 +88,16 @@ async function startServer() {
       query,
       body: req.body,
       headers: req.headers,
+      requestOrigin: extractSafeOrigin(req),
     });
     if (result.headers) {
       for (const [k, v] of Object.entries(result.headers)) {
         res.setHeader(k, v);
       }
+    }
+    if (result.rawBuffer) {
+      res.status(result.status).send(result.rawBuffer);
+      return;
     }
     if (result.rawText !== undefined) {
       res.status(result.status).send(result.rawText);
@@ -100,7 +109,29 @@ async function startServer() {
   app.get('/api/paystack/invoice', async (req, res) => {
     const rawRef = typeof req.query.ref === 'string' ? req.query.ref : '';
     const scopedToken = typeof req.query.token === 'string' ? req.query.token : '';
-    const result = await handlePaystackInvoiceLookup(rawRef, extractClientIp(req), fetch, { scopedToken });
+    const format = typeof req.query.format === 'string' ? req.query.format : '';
+    const doc = typeof req.query.doc === 'string' ? req.query.doc : '';
+    const result = await handlePaystackInvoiceLookup(rawRef, extractClientIp(req), fetch, {
+      scopedToken,
+      format,
+      doc,
+    });
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    if (result.rawBuffer) {
+      res.status(result.status).send(result.rawBuffer);
+      return;
+    }
+    res.status(result.status).json(result.body);
+  });
+
+  app.post('/api/paystack/initialize', async (req, res) => {
+    const result = await handlePaystackInitialize(req.body, extractClientIp(req), fetch, {
+      requestOrigin: extractSafeOrigin(req),
+    });
     if (result.headers) {
       for (const [k, v] of Object.entries(result.headers)) {
         res.setHeader(k, v);
@@ -119,8 +150,11 @@ async function startServer() {
             ? req.query.request_code
             : '',
       invoiceNumber: typeof req.query.invoice === 'string' ? req.query.invoice : '',
+      token: typeof req.query.token === 'string' ? req.query.token : '',
     };
-    const result = await handlePaystackVerify(target, extractClientIp(req));
+    const result = await handlePaystackVerify(target, extractClientIp(req), fetch, {
+      requestOrigin: extractSafeOrigin(req),
+    });
     if (result.headers) {
       for (const [k, v] of Object.entries(result.headers)) {
         res.setHeader(k, v);
@@ -130,7 +164,9 @@ async function startServer() {
   });
 
   app.post('/api/paystack/verify', async (req, res) => {
-    const result = await handlePaystackVerify(req.body, extractClientIp(req));
+    const result = await handlePaystackVerify(req.body, extractClientIp(req), fetch, {
+      requestOrigin: extractSafeOrigin(req),
+    });
     if (result.headers) {
       for (const [k, v] of Object.entries(result.headers)) {
         res.setHeader(k, v);

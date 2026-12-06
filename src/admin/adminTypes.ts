@@ -12,10 +12,28 @@ export type DateRangeKey = '7d' | '30d' | '90d' | 'all';
 export interface AuthReadinessStatus {
   supabaseConfigured: boolean;
   ownerAuthConfigured: boolean;
-  paystackMode: 'test';
+  paystackMode: 'test' | 'live';
   paystackTestConfigured: boolean;
+  paystackLiveConfigured?: boolean;
   paystackLiveEnabled: boolean;
   geminiConfigured: boolean;
+}
+
+export interface InquiryNotificationSummary {
+  status: 'sending' | 'sent' | 'failed';
+  ambiguousDelivery: boolean;
+  attempts: number;
+  lastError: string | null;
+  sentAt: string | null;
+}
+
+export interface BillingOutboxSummary {
+  status: 'sending' | 'sent' | 'failed';
+  ambiguousDelivery: boolean;
+  recipientEmail: string;
+  lastError: string | null;
+  sentAt: string | null;
+  attempts: number;
 }
 
 export interface AdminInquiry {
@@ -36,6 +54,9 @@ export interface AdminInquiry {
   converted_project_id: string | null;
   created_at: string;
   updated_at: string;
+  convertedProject?: AdminProject | null;
+  convertedClient?: AdminClient | null;
+  notification?: InquiryNotificationSummary | null;
 }
 
 export interface AdminClient {
@@ -115,6 +136,10 @@ export interface AdminInvoice {
   client?: AdminClient | null;
   project?: AdminProject | null;
   receipt?: AdminReceipt | null;
+  emailOutbox?: {
+    invoice: BillingOutboxSummary | null;
+    receipt: BillingOutboxSummary | null;
+  };
 }
 
 export interface AdminPayment {
@@ -176,9 +201,11 @@ export interface OverviewPayload {
     supabaseConfigured: boolean;
     ownerAuthConfigured: boolean;
     allowlistCount: number;
-    paystackMode: 'test';
+    paystackMode: 'test' | 'live';
     paystackTestConfigured: boolean;
+    paystackLiveConfigured?: boolean;
     paystackLiveEnabled: boolean;
+    smtpConfigured?: boolean;
     geminiConfigured: boolean;
   };
 }

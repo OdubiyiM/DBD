@@ -17,6 +17,8 @@ export interface InvoiceRecord {
   customerName: string;
   customerEmailLabel: string;
   currency: 'NGN';
+  mode?: 'test' | 'live';
+  paystackReady?: boolean;
   issuedAt: string;
   dueDate: string;
   lineItems: InvoiceLineItem[];
@@ -90,10 +92,12 @@ export function downloadSafeHtmlDocument(filename: string, title: string, bodyHt
 export function InvoiceDocumentView({
   invoice,
   mode,
+  pdfDownloadUrl,
   onBack,
 }: {
   invoice: InvoiceRecord;
   mode: 'invoice' | 'receipt';
+  pdfDownloadUrl?: string | null;
   onBack: () => void;
 }) {
   // Never render a Payment Receipt unless server verification explicitly confirmed paid + receiptReady
@@ -102,7 +106,9 @@ export function InvoiceDocumentView({
     return null;
   }
 
-  function handleDownload() {
+  const isTestMode = invoice.isSandboxDemo || invoice.mode !== 'live';
+
+  function handleHtmlFallbackDownload() {
     const docNum = isReceipt ? invoice.receiptNumber || invoice.invoiceNumber : invoice.invoiceNumber;
     const rowsHtml = invoice.lineItems
       .map(
@@ -116,7 +122,7 @@ export function InvoiceDocumentView({
       .join('');
 
     const html = `
-      <div class="watermark">TEST MODE SANDBOX — NOT A REAL FINANCIAL CHARGE OR TAX DOCUMENT</div>
+      ${isTestMode ? '<div class="watermark">TEST MODE DOCUMENT — NO REAL FINANCIAL CHARGE</div>' : ''}
       <div class="head">
         <div>
           <strong style="font-size:18px">&lt;D&gt; Dara Digital Build</strong>
@@ -124,10 +130,10 @@ export function InvoiceDocumentView({
           <p style="margin:0;font-size:12px;color:#64748B">${escapeDocHtml(site.email)} · WhatsApp: ${escapeDocHtml(site.whatsappDisplay)}</p>
         </div>
         <div style="text-align:right">
-          <span class="badge ${isReceipt ? 'paid' : ''}">${isReceipt ? 'VERIFIED TEST RECEIPT' : 'APPROVED PROJECT INVOICE'}</span>
+          <span class="badge ${isReceipt ? 'paid' : ''}">${isReceipt ? (isTestMode ? 'VERIFIED TEST RECEIPT' : 'PAYMENT RECEIPT') : 'PROJECT INVOICE'}</span>
           <h3 style="margin:6px 0">${escapeDocHtml(docNum)}</h3>
           <p style="margin:0;font-size:12px">Status: <strong>${escapeDocHtml(
-            invoice.status === 'paid' ? 'PAID (TEST VERIFIED)' : invoice.status.toUpperCase(),
+            invoice.status === 'paid' ? (isTestMode ? 'PAID (TEST)' : 'PAID') : invoice.status.toUpperCase(),
           )}</strong></p>
         </div>
       </div>
@@ -159,13 +165,13 @@ export function InvoiceDocumentView({
       </table>
       <div class="totals">
         <div><span>Amount Due</span><strong>${escapeDocHtml(formatNairaFromKobo(invoice.amountDueKobo))}</strong></div>
-        <div><span>Paid (Test Verified)</span><strong>${escapeDocHtml(formatNairaFromKobo(invoice.amountPaidKobo))}</strong></div>
+        <div><span>Paid</span><strong>${escapeDocHtml(formatNairaFromKobo(invoice.amountPaidKobo))}</strong></div>
         <div class="bal"><span>Balance</span><strong>${escapeDocHtml(formatNairaFromKobo(invoice.balanceKobo))}</strong></div>
       </div>
       <div class="foot">${
         isReceipt
-          ? 'Receipt issued strictly from server-side Paystack Test Mode verification (no real charge).'
-          : 'Invoices are issued individually per agreed milestone in kobo.'
+          ? 'Receipt issued strictly from server-side Paystack verification.'
+          : 'Invoices are issued individually per agreed milestone in NGN.'
       }</div>`;
 
     downloadSafeHtmlDocument(`${docNum}.html`, `${docNum} — Dara Digital Build`, html);
@@ -178,19 +184,27 @@ export function InvoiceDocumentView({
           <ArrowLeft size={16} aria-hidden="true" /> Back to Invoice Details
         </button>
         <div className="dbd-admin-btn-row">
-          <button type="button" className="btn btn-outline-dark" onClick={handleDownload}>
-            <Download size={16} aria-hidden="true" /> Download {isReceipt ? 'Receipt' : 'Invoice'} (.html)
-          </button>
-          <button type="button" className="btn btn-blue" onClick={() => window.print()}>
-            <Printer size={16} aria-hidden="true" /> Print / Save {isReceipt ? 'Receipt' : 'Invoice'} PDF
+          {pdfDownloadUrl ? (
+            <a className="btn btn-blue" href={pdfDownloadUrl} download>
+              <Download size={16} aria-hidden="true" /> Download {isReceipt ? 'Receipt' : 'Invoice'} PDF
+            </a>
+          ) : (
+            <button type="button" className="btn btn-outline-dark" onClick={handleHtmlFallbackDownload}>
+              <Download size={16} aria-hidden="true" /> Download {isReceipt ? 'Receipt' : 'Invoice'} (.html)
+            </button>
+          )}
+          <button type="button" className="btn btn-outline-dark" onClick={() => window.print()}>
+            <Printer size={16} aria-hidden="true" /> Print
           </button>
         </div>
       </div>
 
-      <article className="dbd-print-sheet" aria-label={isReceipt ? 'Verified Test Receipt' : 'Approved Test Invoice'}>
-        <div className="dbd-print-watermark">
-          TEST DOCUMENT — NO REAL PAYMENT
-        </div>
+      <article className="dbd-print-sheet" aria-label={isReceipt ? 'Verified Payment Receipt' : 'Approved Project Invoice'}>
+        {isTestMode && (
+          <div className="dbd-print-watermark">
+            TEST DOCUMENT — NO REAL PAYMENT
+          </div>
+        )}
 
         <header className="dbd-print-header">
           <div className="dbd-print-brand">
@@ -203,14 +217,16 @@ export function InvoiceDocumentView({
 
           <div className="dbd-print-title-block">
             <span className={`dbd-doc-badge ${isReceipt ? 'is-paid' : 'is-invoice'}`}>
-              {isReceipt ? 'VERIFIED TEST RECEIPT' : 'APPROVED PROJECT INVOICE'}
+              {isReceipt ? (isTestMode ? 'VERIFIED TEST RECEIPT' : 'VERIFIED RECEIPT') : 'APPROVED PROJECT INVOICE'}
             </span>
             <h3>{isReceipt ? invoice.receiptNumber : invoice.invoiceNumber}</h3>
             <p className="dbd-print-meta-line">
               Status:{' '}
               <strong>
                 {invoice.status === 'paid'
-                  ? 'PAID (TEST VERIFIED)'
+                  ? isTestMode
+                    ? 'PAID (TEST VERIFIED)'
+                    : 'PAID'
                   : invoice.status.toUpperCase()}
               </strong>
             </p>

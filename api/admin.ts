@@ -1,5 +1,6 @@
 import { handleAdminRequest } from '../server/adminService.js';
 import {
+  extractSafeOrigin,
   readJsonBody,
   sendJson,
   type ServerlessRequest,
@@ -37,7 +38,19 @@ export default async function handler(req: ServerlessRequest, res: import('node:
     query: queryMap,
     body,
     headers: req.headers,
+    requestOrigin: extractSafeOrigin(req),
   });
+
+  if (result.rawBuffer) {
+    if (result.headers) {
+      for (const [k, v] of Object.entries(result.headers)) {
+        res.setHeader(k, v);
+      }
+    }
+    res.statusCode = result.status;
+    res.end(result.rawBuffer);
+    return;
+  }
 
   if (result.rawText !== undefined) {
     if (result.headers) {

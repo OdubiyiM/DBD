@@ -114,6 +114,7 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
           ownerAuthConfigured: false,
           paystackMode: 'test',
           paystackTestConfigured: false,
+          paystackLiveConfigured: false,
           paystackLiveEnabled: false,
           geminiConfigured: false,
         });
@@ -236,12 +237,14 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
       supabaseConfigured: Boolean(readiness?.supabaseConfigured),
       ownerAuthConfigured: Boolean(readiness?.ownerAuthConfigured),
       allowlistCount: allowlistHints.length,
-      paystackMode: 'test',
+      paystackMode: readiness?.paystackMode || 'test',
       paystackTestConfigured: Boolean(readiness?.paystackTestConfigured),
-      paystackLiveEnabled: false,
+      paystackLiveConfigured: Boolean(readiness?.paystackLiveConfigured),
+      paystackLiveEnabled: Boolean(readiness?.paystackLiveEnabled),
+      smtpConfigured: overview?.integrations?.smtpConfigured,
       geminiConfigured: Boolean(readiness?.geminiConfigured),
     }),
-    [readiness, allowlistHints.length],
+    [readiness, allowlistHints.length, overview?.integrations?.smtpConfigured],
   );
 
   const effectiveOverview = useMemo(() => {
@@ -410,6 +413,34 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
       URL.revokeObjectURL(url);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : `Unable to export ${entity} CSV.`);
+    }
+  }
+
+  async function handleDownloadPdf(invoiceId: string, doc: 'invoice' | 'receipt') {
+    if (sandboxMode) {
+      setErrorBanner('Real PDF generation runs on live server storage.');
+      return;
+    }
+    try {
+      const res = await apiFetch(`invoices/pdf?id=${encodeURIComponent(invoiceId)}&doc=${doc}`, {
+        method: 'GET',
+      });
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => null)) as { message?: string } | null;
+        throw new Error(errData?.message || `Unable to download ${doc} PDF.`);
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('Content-Disposition') || '';
+      const match = /filename="([^"]+)"/i.exec(cd);
+      const filename = match ? match[1] : `dbd-${doc}-${invoiceId.slice(0, 8)}.pdf`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : `Unable to download ${doc} PDF.`);
     }
   }
 
@@ -621,7 +652,7 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                         id: `sb-cli-${Date.now()}`,
                         business_name: target.business_name,
                         contact_name: target.contact_name,
-                        email: target.contact_info.includes('@') ? target.contact_info : null,
+                        email: payload.clientEmail || (target.contact_info.includes('@') ? target.contact_info : null),
                         phone: target.contact_info.includes('@') ? null : target.contact_info,
                         notes: target.owner_notes,
                       };
@@ -649,16 +680,65 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                         projects: [prj, ...prev.projects],
                         inquiries: prev.inquiries.map((i) =>
                           i.id === target.id
-                            ? { ...i, status: 'converted', converted_client_id: cli.id, converted_project_id: prj.id }
+                            ? {
+                                ...i,
+                                status: 'converted',
+                                converted_client_id: cli.id,
+                                converted_project_id: prj.id,
+                                convertedProject: prj,
+                                convertedClient: cli,
+                              }
                             : i,
                         ),
                       }));
+                      if (payload.openInvoiceBuilder) {
+                        setInvoiceProjectPreselect(prj);
+                        setNewInvoiceModal(true);
+                        navigateSection('invoices');
+                      }
                       return;
                     }
                     const res = await apiFetch('inquiries/convert', { method: 'POST', body: JSON.stringify(payload) });
-                    await readApiJsonOrThrow(res, 'Could not convert inquiry.');
+                    const converted = await readApiJsonOrThrow<{
+                      ok?: boolean;
+                      client?: AdminClient | null;
+                      project?: AdminProject | null;
+                    }>(res, 'Could not convert inquiry.');
                     await loadWorkspaceData();
+                    if (payload.openInvoiceBuilder && converted.project) {
+                      setInvoiceProjectPreselect({
+                        ...converted.project,
+                        client: converted.client || null,
+                      });
+                      setNewInvoiceModal(true);
+                      navigateSection('invoices');
+                    }
                   }}
+                  onCreateInvoiceForConverted={(inq) => {
+                    if (!inq.convertedProject) return;
+                    const cli =
+                      inq.convertedClient ||
+                      activeClients.find((c) => c.id === inq.convertedProject?.client_id) ||
+                      null;
+                    setInvoiceProjectPreselect({
+                      ...inq.convertedProject,
+                      client: cli,
+                    });
+                    setNewInvoiceModal(true);
+                    navigateSection('invoices');
+                  }}
+                  onRetryNotification={
+                    sandboxMode
+                      ? undefined
+                      : async (inquiryId, confirmNotInInbox) => {
+                          const res = await apiFetch('inquiries/retry-notification', {
+                            method: 'POST',
+                            body: JSON.stringify({ inquiryId, confirmNotInInbox: Boolean(confirmNotInInbox) }),
+                          });
+                          await readApiJsonOrThrow(res, 'Could not retry inquiry alert email.');
+                          await loadWorkspaceData();
+                        }
+                  }
                 />
               )}
 
@@ -702,14 +782,47 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                   projects={activeProjects}
                   preselectedProject={invoiceProjectPreselect}
                   showNewModal={newInvoiceModal}
+                  paystackMode={activeIntegrations.paystackMode}
+                  paystackLiveEnabled={activeIntegrations.paystackLiveEnabled}
+                  paystackLiveConfigured={activeIntegrations.paystackLiveConfigured}
+                  isSandbox={sandboxMode}
                   onOpenNewModal={() => setNewInvoiceModal(true)}
                   onCloseNewModal={() => setNewInvoiceModal(false)}
                   lastCreatedToken={lastTokenNotice}
                   onExportCsv={() => void handleExportCsv('invoices')}
+                  onDownloadPdf={handleDownloadPdf}
+                  onRetryEmail={
+                    sandboxMode
+                      ? undefined
+                      : async (invoiceId, emailType, options) => {
+                          const res = await apiFetch('invoices/retry-email', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                              invoiceId,
+                              emailType,
+                              clientEmail: options?.clientEmail,
+                              confirmNotInInbox: Boolean(options?.confirmNotInInbox),
+                            }),
+                          });
+                          await readApiJsonOrThrow(res, 'Could not send customer billing email.');
+                          await loadWorkspaceData();
+                        }
+                  }
                   onCreateInvoice={async (payload) => {
                     if (sandboxMode) {
-                      const cli = payload.newClient ? {id:'sb-client-'+Date.now(), business_name:payload.newClient.businessName, contact_name:payload.newClient.contactName, email:payload.newClient.email || null, phone:payload.newClient.phone || null, notes:'', created_at:new Date().toISOString(), updated_at:new Date().toISOString()} : sandbox.clients.find((c) => c.id === payload.clientId) || sandbox.clients[0];
-                      if (!cli) throw Error('Choose a client.');
+                      const cli = payload.newClient
+                        ? {
+                            id: 'sb-client-' + Date.now(),
+                            business_name: payload.newClient.businessName,
+                            contact_name: payload.newClient.contactName,
+                            email: payload.newClient.email || null,
+                            phone: payload.newClient.phone || null,
+                            notes: '',
+                            created_at: new Date().toISOString(),
+                            updated_at: new Date().toISOString(),
+                          }
+                        : sandbox.clients.find((c) => c.id === payload.clientId) || sandbox.clients[0];
+                      if (!cli) throw new Error('Choose a client.');
                       const totalKobo = payload.lineItems.reduce(
                         (s, it) => s + it.quantity * it.unitAmountKobo,
                         0,
@@ -733,9 +846,9 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                         frozen_at: payload.issueImmediately ? now : null,
                         issued_at: payload.issueImmediately ? now : null,
                         due_date: payload.dueDate || null,
-                        paystack_request_code: payload.paystackRequestCode || null,
-                        hosted_invoice_url: payload.hostedInvoiceUrl || null,
-                        mode: 'test',
+                        paystack_request_code: null,
+                        hosted_invoice_url: null,
+                        mode: payload.mode,
                         note: payload.note,
                         created_at: now,
                         clientName: cli.business_name,
@@ -751,13 +864,18 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                           line_total_kobo: it.quantity * it.unitAmountKobo,
                         })),
                       };
-                      setSandbox((prev) => ({ ...prev, clients: payload.newClient ? [cli, ...prev.clients] : prev.clients, invoices: [created, ...prev.invoices] }));
+                      setSandbox((prev) => ({
+                        ...prev,
+                        clients: payload.newClient ? [cli, ...prev.clients] : prev.clients,
+                        invoices: [created, ...prev.invoices],
+                      }));
                       return;
                     }
                     const res = await apiFetch('invoices', { method: 'POST', body: JSON.stringify(payload) });
                     const data = (await res.json().catch(() => null)) as {
                       invoice?: AdminInvoice;
                       customerAccessToken?: string;
+                      invoiceEmail?: { deliveryStatus?: string; sanitizedError?: string };
                       message?: string;
                     } | null;
                     if (!res.ok || !data?.invoice) throw new Error(data?.message || 'Unable to save invoice.');
@@ -766,6 +884,11 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                         invoiceNumber: data.invoice.invoice_number,
                         token: data.customerAccessToken,
                       });
+                    }
+                    if (data.invoiceEmail?.deliveryStatus === 'failed') {
+                      setErrorBanner(
+                        `Invoice ${data.invoice.invoice_number} was issued, but the customer email failed: ${data.invoiceEmail.sanitizedError || 'use Retry email or Share.'}`,
+                      );
                     }
                     await loadWorkspaceData();
                   }}
@@ -806,6 +929,8 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                   payments={activePayments}
                   receipts={activeReceipts}
                   reconciliation={effectiveOverview?.reconciliation || null}
+                  isSandbox={sandboxMode}
+                  onDownloadReceiptPdf={(invoiceId) => handleDownloadPdf(invoiceId, 'receipt')}
                   onExportCsv={() => void handleExportCsv('payments')}
                   onRecordRefund={async (paymentId, refundKobo) => {
                     if (sandboxMode) {

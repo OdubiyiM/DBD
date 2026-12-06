@@ -128,9 +128,32 @@ export default function App() {
     const privateParams = new URLSearchParams(window.location.hash.slice(1));
     const invoiceNumber = privateParams.get("invoice") || params.get("invoice") || "";
     const invoiceToken = privateParams.get("token") || params.get("token") || "";
+    const callbackRef =
+      params.get("trxref") ||
+      params.get("reference") ||
+      privateParams.get("trxref") ||
+      privateParams.get("reference") ||
+      "";
+    const callbackRequestCode =
+      params.get("request_code") ||
+      params.get("requestCode") ||
+      privateParams.get("request_code") ||
+      "";
     if (invoiceNumber && invoiceToken) {
-      setCheckoutState({ open: true, invoiceNumber, invoiceToken });
-      if (!privateParams.get("token")) window.history.replaceState(null, "", window.location.pathname + "#" + new URLSearchParams({invoice:invoiceNumber,token:invoiceToken}));
+      setCheckoutState({
+        open: true,
+        invoiceNumber,
+        invoiceToken,
+        callbackRef: callbackRef || undefined,
+        callbackRequestCode: callbackRequestCode || undefined,
+      });
+      if (window.location.search || !privateParams.get("token")) {
+        window.history.replaceState(
+          null,
+          "",
+          window.location.pathname + "#" + new URLSearchParams({ invoice: invoiceNumber, token: invoiceToken }),
+        );
+      }
     }
   }, []);
 
@@ -890,7 +913,7 @@ export default function App() {
         <div className="wrap footer-privacy" id="privacy">
           <strong>Privacy &amp; billing</strong>
           <p>
-            Project requests you submit are stored securely and sent to Dara Digital Build so we can respond to your enquiry, prepare your quote and manage your project. Invoices reflect the agreed work and payment terms. Card payments are handled by our payment provider; DBD does not collect card details. Online payments are currently being tested and are not yet available for real transactions. Contact us to discuss payment options.
+            Project requests you submit are stored securely and sent to Dara Digital Build so we can respond to your enquiry, prepare your quote, and manage your project. Approved invoices reflect your agreed deliverables and NGN payment terms. Online card and bank payments are processed securely via Paystack; Dara Digital Build never collects or stores card details, and verified receipts are issued only after server-side confirmation.
           </p>
         </div>
         <div className="wrap footer-bottom">© {new Date().getFullYear()} Dara Digital Build. All rights reserved.</div>

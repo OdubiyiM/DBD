@@ -184,7 +184,7 @@ export function AdminOverview({
         <div className="dbd-admin-panel-head">
           <div>
             <h3>Recent invoices</h3>
-            <p>Owner-approved NGN milestones (Test Mode)</p>
+            <p>Owner-approved NGN milestones</p>
           </div>
           <button type="button" className="dbd-admin-link-btn" onClick={() => onNavigate('invoices')}>
             All invoices
@@ -256,7 +256,9 @@ export function AdminOverview({
           <div>
             <strong>Paystack Gateway</strong>
             <span>
-              Test Mode only · {data.integrations.paystackTestConfigured ? 'sk_test_ active' : 'sk_test_ unset'}
+              {data.integrations.paystackMode === 'live' && data.integrations.paystackLiveEnabled
+                ? 'Live Mode active (sk_live_)'
+                : `Test Mode · ${data.integrations.paystackTestConfigured ? 'sk_test_ active' : 'sk_test_ unset'}`}
             </span>
           </div>
         </div>
