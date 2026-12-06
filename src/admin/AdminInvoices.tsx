@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react';
-import { Copy, ExternalLink, Plus, Printer, Trash2 } from 'lucide-react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { Copy, ExternalLink, Mail, MessageCircle, Plus, Printer, Trash2 } from 'lucide-react';
 import {
   formatLagosDate,
   formatNgnFromKobo,
@@ -30,6 +30,7 @@ export function AdminInvoices({
   onCloseNewModal: () => void;
   onCreateInvoice: (payload: {
     clientId: string;
+    newClient?: { businessName: string; contactName: string; email: string; phone: string };
     projectId: string;
     quoteRef: string;
     paymentStage: AdminInvoice['payment_stage'];
@@ -50,6 +51,9 @@ export function AdminInvoices({
   onExportCsv: () => void;
 }) {
   const [clientId, setClientId] = useState(preselectedProject?.client_id || clients[0]?.id || '');
+  const [newClient, setNewClient] = useState({ businessName: '', contactName: '', email: '', phone: '' });
+  const [share, setShare] = useState<{url:string; message:string; email:string; phone:string; number:string}|null>(null);
+  const [formError,setFormError]=useState('');
   const [projectId, setProjectId] = useState(preselectedProject?.id || '');
   const [quoteRef, setQuoteRef] = useState(preselectedProject?.reference || '');
   const [paymentStage, setPaymentStage] = useState<AdminInvoice['payment_stage']>('full');
@@ -69,6 +73,14 @@ export function AdminInvoices({
   const [copiedNotice, setCopiedNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+    if (!showNewModal) return;
+    setClientId(preselectedProject?.client_id || 'new');
+    setProjectId(preselectedProject?.id || '');
+    setQuoteRef(preselectedProject?.reference || '');
+    setNewClient({businessName:'',contactName:'',email:'',phone:''});
+    setFormError('');
+  }, [showNewModal, preselectedProject]);
   const computedTotalKobo = items.reduce((sum, it) => {
     const qty = Math.max(1, Math.trunc(Number(it.quantity) || 1));
     const unitKobo = Math.max(0, Math.round((Number(it.unitNaira) || 0) * 100));
@@ -77,12 +89,14 @@ export function AdminInvoices({
 
   async function submitNewInvoice(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const effectiveClientId = clientId || clients[0]?.id || '';
-    if (!effectiveClientId) return;
+    const effectiveClientId = clientId || 'new';
+    if (effectiveClientId === "new" && !newClient.email.trim() && !newClient.phone.trim()) {setFormError("Enter an email or WhatsApp number."); return;}
+    setFormError('');
     setBusy(true);
     try {
       await onCreateInvoice({
-        clientId: effectiveClientId,
+        clientId: effectiveClientId === "new" ? "" : effectiveClientId,
+        newClient: effectiveClientId === "new" || !effectiveClientId ? newClient : undefined,
         projectId,
         quoteRef,
         paymentStage,
@@ -100,22 +114,23 @@ export function AdminInvoices({
         })),
       });
       onCloseNewModal();
-    } finally {
+    } catch(err) {setFormError(err instanceof Error ? err.message : 'Unable to create invoice.');}
+    finally {
       setBusy(false);
     }
   }
 
   async function copyScopedCustomerLink(inv: AdminInvoice) {
-    const tok = await onInvoiceAction(inv.id, 'issue_token');
-    if (!tok) return;
-    const url = `${window.location.origin}/?checkout=paystack&invoice=${encodeURIComponent(inv.invoice_number)}&token=${encodeURIComponent(tok)}`;
     try {
-      await navigator.clipboard.writeText(url);
-      setCopiedNotice(`Copied scoped customer invoice link for ${inv.invoice_number}`);
-      window.setTimeout(() => setCopiedNotice(''), 4000);
-    } catch {
-      setCopiedNotice(`Scoped token: ${tok}`);
-    }
+      const tok = lastCreatedToken?.invoiceNumber === inv.invoice_number ? lastCreatedToken.token : await onInvoiceAction(inv.id, 'issue_token');
+      if (!tok) throw Error('Unable to prepare invoice link.');
+      const url = window.location.origin + '/#' + new URLSearchParams({invoice:inv.invoice_number,token:tok});
+      const client = inv.client || clients.find(c=>c.id===inv.client_id);
+      const message = `Hello ${client?.contact_name || client?.business_name || 'there'}, here is your Dara Digital Build invoice ${inv.invoice_number} for ${formatNgnFromKobo(inv.amount_due_kobo)}. View your itemised invoice here: ${url}\nThis is a test invoice; no real payment is due. Thank you, DBD.`;
+      let phone = (client?.phone || '').replace(/[^0-9]/g,'');
+      if (phone.startsWith('0') && phone.length===11) phone='234'+phone.slice(1);
+      setShare({url,message,email:client?.email||'',phone,number:inv.invoice_number});
+    } catch(err) {setCopiedNotice(err instanceof Error ? err.message : 'Unable to prepare invoice link.');}
   }
 
   return (
@@ -123,9 +138,9 @@ export function AdminInvoices({
       <section className="dbd-admin-panel">
         <div className="dbd-admin-panel-head">
           <div>
-            <h2>Invoices (Test Mode Only)</h2>
+            <h2>Invoices</h2>
             <p>
-              Owner-approved itemized NGN invoices. Live charges stay disabled; deposit and balance milestones are billed separately with no assumed percentages.
+              Create, preview and share professional website project invoices. Test payments only for now.
             </p>
           </div>
           <div className="dbd-admin-btn-row">
@@ -141,7 +156,8 @@ export function AdminInvoices({
         {(copiedNotice || lastCreatedToken) && (
           <div className="dbd-admin-alert-ok" role="status">
             {copiedNotice ||
-              `Issued scoped customer token for ${lastCreatedToken!.invoiceNumber}: ${lastCreatedToken!.token}`}
+              `Invoice ${lastCreatedToken!.invoiceNumber} created. Select Share to send the private invoice link.`}
+            {lastCreatedToken && invoices.find(i=>i.invoice_number===lastCreatedToken.invoiceNumber && i.status!=='draft' && i.status!=='void') && <button type="button" className="btn btn-blue" onClick={()=>void copyScopedCustomerLink(invoices.find(i=>i.invoice_number===lastCreatedToken.invoiceNumber)!)}>Share invoice</button>}
           </div>
         )}
 
@@ -199,19 +215,19 @@ export function AdminInvoices({
                                 setAttachUrl(inv.hosted_invoice_url || '');
                               }}
                             >
-                              Link PRQ
+                              Connect payment
                             </button>
                             <button type="button" className="dbd-admin-link-btn" onClick={() => onInvoiceAction(inv.id, 'void')}>
                               Void
                             </button>
                             <button type="button" className="dbd-admin-link-btn" onClick={() => onInvoiceAction(inv.id, 'reissue')}>
-                              Reissue
+                              Duplicate
                             </button>
                           </>
                         )}
-                        <button type="button" className="dbd-admin-link-btn" onClick={() => copyScopedCustomerLink(inv)}>
-                          <Copy size={12} aria-hidden="true" /> Link
-                        </button>
+                        {inv.status !== 'draft' && inv.status !== 'void' && <button type="button" className="dbd-admin-link-btn" onClick={() => copyScopedCustomerLink(inv)}>
+                          <MessageCircle size={12} aria-hidden="true" /> Share
+                        </button>}
                       </div>
                     </td>
                   </tr>
@@ -227,23 +243,19 @@ export function AdminInvoices({
           <div className="dbd-admin-modal is-wide">
             <div className="dbd-admin-panel-head">
               <div>
-                <h3>New owner-approved invoice (Test Mode)</h3>
-                <p>Items are locked in kobo once issued; live billing remains off.</p>
+                <h3>Create an invoice</h3>
+                <p>Choose a client, add your services and set the price. Sandbox billing only.</p>
               </div>
               <button type="button" className="dbd-admin-close" onClick={onCloseNewModal}>
                 Close
               </button>
             </div>
-            {clients.length === 0 ? (
-              <p className="dbd-admin-empty">
-                No approved client records found yet. Convert an inquiry into a Client &amp; Project first before drafting an invoice.
-              </p>
-            ) : (
               <form className="dbd-admin-form-grid" onSubmit={submitNewInvoice}>
                 <div className="dbd-admin-two-col">
                   <label>
                     Client
-                    <select value={clientId || clients[0]?.id} onChange={(e) => setClientId(e.target.value)}>
+                    <select value={clientId || "new"} onChange={(e) => {setClientId(e.target.value);setProjectId("");}}>
+                      <option value="new">+ Add a new client</option>
                       {clients.map((c) => (
                         <option key={c.id} value={c.id}>
                           {c.business_name} ({c.contact_name})
@@ -255,7 +267,7 @@ export function AdminInvoices({
                     Linked project (optional)
                     <select value={projectId} onChange={(e) => setProjectId(e.target.value)}>
                       <option value="">None</option>
-                      {projects.map((p) => (
+                      {projects.filter(p=>p.client_id===(clientId || clients[0]?.id)).map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.reference} — {p.title}
                         </option>
@@ -264,41 +276,28 @@ export function AdminInvoices({
                   </label>
                 </div>
 
+                {(clientId === 'new' || !clientId) && <div className="dbd-admin-two-col">
+                  <label>Business name<input required value={newClient.businessName} onChange={e=>setNewClient({...newClient,businessName:e.target.value})}/></label>
+                  <label>Contact name<input required value={newClient.contactName} onChange={e=>setNewClient({...newClient,contactName:e.target.value})}/></label>
+                  <label>Email<input type="email" value={newClient.email} onChange={e=>setNewClient({...newClient,email:e.target.value})}/></label>
+                  <label>WhatsApp number<input type="tel" value={newClient.phone} onChange={e=>setNewClient({...newClient,phone:e.target.value})}/></label>
+                </div>}
                 <div className="dbd-admin-two-col">
                   <label>
-                    Payment stage (explicit — no assumed split)
+                    Payment type
                     <select
                       value={paymentStage}
                       onChange={(e) => setPaymentStage(e.target.value as AdminInvoice['payment_stage'])}
                     >
-                      <option value="deposit">Separate deposit invoice</option>
-                      <option value="balance">Separate balance invoice</option>
-                      <option value="full">Single full-scope invoice</option>
+                      <option value="deposit">Deposit</option>
+                      <option value="balance">Balance</option>
+                      <option value="full">Full payment</option>
                       <option value="other">Custom milestone</option>
                     </select>
                   </label>
                   <label>
                     Due date (optional)
                     <input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
-                  </label>
-                </div>
-
-                <div className="dbd-admin-two-col">
-                  <label>
-                    Quote reference
-                    <input
-                      value={quoteRef}
-                      onChange={(e) => setQuoteRef(e.target.value)}
-                      placeholder="DBD-Q-..."
-                    />
-                  </label>
-                  <label>
-                    Stage description label
-                    <input
-                      value={stageLabel}
-                      onChange={(e) => setStageLabel(e.target.value)}
-                      placeholder="e.g. Milestone 1 Agreed Build"
-                    />
                   </label>
                 </div>
 
@@ -315,6 +314,7 @@ export function AdminInvoices({
                       + Add item
                     </button>
                   </div>
+                  <div className="dbd-admin-item-row dbd-admin-item-labels"><span>Service</span><span>Qty</span><span>Price (₦)</span></div>
                   {items.map((it, idx) => (
                     <div key={idx} className="dbd-admin-item-row">
                       <input
@@ -364,22 +364,6 @@ export function AdminInvoices({
                   </p>
                 </div>
 
-                <div className="dbd-admin-two-col">
-                  <label>
-                    Paystack Payment Request code (optional PRQ_...)
-                    <input value={prqCode} onChange={(e) => setPrqCode(e.target.value)} placeholder="PRQ_..." />
-                  </label>
-                  <label>
-                    Hosted Paystack URL (optional https://paystack.com/...)
-                    <input
-                      type="url"
-                      value={hostedUrl}
-                      onChange={(e) => setHostedUrl(e.target.value)}
-                      placeholder="https://paystack.com/pay/..."
-                    />
-                  </label>
-                </div>
-
                 <label>
                   Note (optional)
                   <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={400} />
@@ -391,18 +375,28 @@ export function AdminInvoices({
                     checked={issueImmediately}
                     onChange={(e) => setIssueImmediately(e.target.checked)}
                   />
-                  <span>Issue &amp; freeze itemized totals immediately (recommended)</span>
+                  <span>Issue now (uncheck to save a draft)</span>
                 </label>
 
-                <button type="submit" className="btn btn-blue" disabled={busy || computedTotalKobo <= 0}>
-                  {issueImmediately ? 'Create & issue Test Invoice' : 'Save invoice draft'}
-                </button>
+                {formError && <p className="field-error" role="alert">{formError}</p>}
+                <div className="dbd-invoice-sticky-actions"><button type="submit" className="btn btn-blue" disabled={busy || computedTotalKobo <= 0}>
+                  {busy?'Saving…':issueImmediately ? 'Create invoice' : 'Save invoice draft'}
+                </button></div>
               </form>
-            )}
           </div>
         </div>
       )}
 
+      {share && <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Share invoice"><div className="dbd-admin-modal">
+        <div className="dbd-admin-panel-head"><h3>Share {share.number}</h3><button className="dbd-admin-close" onClick={()=>setShare(null)}>Close</button></div>
+        <p>Choose where to open a draft message. Review the recipient and send it yourself.</p>
+        <div className="dbd-admin-detail-box"><p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{share.message}</p></div>
+        <div className="dbd-admin-btn-row">
+          <a className="btn btn-blue" target="_blank" rel="noopener noreferrer" href={`https://wa.me/${share.phone}?text=${encodeURIComponent(share.message)}`}><MessageCircle size={16}/> WhatsApp</a>
+          <a className="btn btn-outline-dark" target="_blank" rel="noopener noreferrer" href={`https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(share.email)}&su=${encodeURIComponent('DBD Invoice '+share.number)}&body=${encodeURIComponent(share.message)}`}><Mail size={16}/> Gmail</a>
+          <button className="btn btn-outline-dark" onClick={async()=>{try{await navigator.clipboard.writeText(share.url);setCopiedNotice('Invoice link copied.');}catch{setCopiedNotice('Copy the link from the message above.');}}}><Copy size={16}/> Copy link</button>
+        </div>{copiedNotice&&<p role="status">{copiedNotice}</p>}
+      </div></div>}
       {attachTarget && (
         <div className="dbd-admin-modal-backdrop" role="dialog" aria-modal="true" aria-label="Attach Paystack link">
           <div className="dbd-admin-modal">
@@ -418,27 +412,30 @@ export function AdminInvoices({
                 <input value={attachPrq} onChange={(e) => setAttachPrq(e.target.value)} placeholder="PRQ_..." />
               </label>
               <label>
-                Hosted Paystack URL (optional)
+                Payment link (copy from Paystack)
                 <input
                   type="url"
                   value={attachUrl}
                   onChange={(e) => setAttachUrl(e.target.value)}
-                  placeholder="https://paystack.com/pay/..."
+                  placeholder="https://paystack.com/..."
                 />
               </label>
               <button
                 type="button"
                 className="btn btn-blue"
+                disabled={!attachPrq.trim() || !attachUrl.trim() || busy}
                 onClick={async () => {
-                  await onInvoiceAction(attachTarget.id, 'attach_paystack', {
+                  setBusy(true); setFormError('');
+                  try { await onInvoiceAction(attachTarget.id, 'attach_paystack', {
                     paystackRequestCode: attachPrq,
                     hostedInvoiceUrl: attachUrl,
                   });
-                  setAttachTarget(null);
+                  setAttachTarget(null); } catch(err) {setFormError(err instanceof Error ? err.message : 'Could not connect payment.');} finally {setBusy(false);}
                 }}
               >
-                Save Paystack Test link
+                Save payment link
               </button>
+              {formError && <p role="alert">{formError}</p>}
             </div>
           </div>
         </div>

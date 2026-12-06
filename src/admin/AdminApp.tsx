@@ -659,7 +659,8 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                   onExportCsv={() => void handleExportCsv('invoices')}
                   onCreateInvoice={async (payload) => {
                     if (sandboxMode) {
-                      const cli = sandbox.clients.find((c) => c.id === payload.clientId) || sandbox.clients[0];
+                      const cli = payload.newClient ? {id:'sb-client-'+Date.now(), business_name:payload.newClient.businessName, contact_name:payload.newClient.contactName, email:payload.newClient.email || null, phone:payload.newClient.phone || null, notes:'', created_at:new Date().toISOString(), updated_at:new Date().toISOString()} : sandbox.clients.find((c) => c.id === payload.clientId) || sandbox.clients[0];
+                      if (!cli) throw Error('Choose a client.');
                       const totalKobo = payload.lineItems.reduce(
                         (s, it) => s + it.quantity * it.unitAmountKobo,
                         0,
@@ -701,14 +702,16 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                           line_total_kobo: it.quantity * it.unitAmountKobo,
                         })),
                       };
-                      setSandbox((prev) => ({ ...prev, invoices: [created, ...prev.invoices] }));
+                      setSandbox((prev) => ({ ...prev, clients: payload.newClient ? [cli, ...prev.clients] : prev.clients, invoices: [created, ...prev.invoices] }));
                       return;
                     }
                     const res = await apiFetch('invoices', { method: 'POST', body: JSON.stringify(payload) });
                     const data = (await res.json().catch(() => null)) as {
                       invoice?: AdminInvoice;
                       customerAccessToken?: string;
+                      message?: string;
                     } | null;
+                    if (!res.ok || !data?.invoice) throw new Error(data?.message || 'Unable to save invoice.');
                     if (data?.invoice && data.customerAccessToken) {
                       setLastTokenNotice({
                         invoiceNumber: data.invoice.invoice_number,
@@ -741,7 +744,8 @@ export default function AdminApp({ onNavigatePublic }: { onNavigatePublic: (path
                       method: 'PATCH',
                       body: JSON.stringify({ id, action, ...(extra || {}) }),
                     });
-                    const data = (await res.json().catch(() => null)) as { customerAccessToken?: string } | null;
+                    const data = (await res.json().catch(() => null)) as { customerAccessToken?: string; message?: string } | null;
+                    if (!res.ok) throw new Error(data?.message || 'Unable to update invoice.');
                     await loadWorkspaceData();
                     return data?.customerAccessToken || null;
                   }}

@@ -45,7 +45,7 @@ export function AdminOverview({
           <span className="dbd-admin-eyebrow">DBD Studio · Owner Workspace</span>
           <h2>Business overview</h2>
           <p>
-            Track inbound website leads, active builds, Paystack Test Mode invoices, and immutable payment receipts from one private workspace.
+            Manage your enquiries, website projects, invoices and payments in one place.
           </p>
         </div>
         <div className="dbd-admin-banner-actions">
